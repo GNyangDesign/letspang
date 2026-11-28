@@ -1,10 +1,10 @@
 {
-  "name": "letspang-workspace",
+  "name": "ultra-rough-cut",
   "version": "1.0.0",
-  "description": "Let's Pang - Realtime Web Multiplayer Casual Shooter",
+  "description": "Ultra Rough Cut - 100% Local Browser Auto Cut Editor & Perspective Face Replacement",
   "scripts": {
-    "dev:server": "node server/server.js",
-    "dev:client": "npm --prefix client run dev",
-    "build:client": "npm --prefix client run build"
+    "dev": "npm --prefix client run dev",
+    "build": "npm --prefix client run build",
+    "preview": "npm --prefix client run preview"
   }
 }

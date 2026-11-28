@@ -1,246 +1,136 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="ko">
-<head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
-  <meta name="mobile-web-app-capable" content="yes">
-  <meta name="apple-mobile-web-app-capable" content="yes">
-  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-  <meta name="theme-color" content="#120b29">
-  <title>Let's Pang! - 초간단 모바일 실시간 방 대전 게임</title>
-  <meta name="description" content="폰으로 가입 없이 방 번호만으로 즐기는 실시간 캐주얼 슈팅 대전 게임, 렛츠팡!">
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Fredoka:wght@400;600;700&family=Jua&family=Outfit:wght@400;600;800;900&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/src/style.css">
-</head>
-<body>
-  <div id="app" class="mobile-app-shell">
-    <!-- Top Nav / Connection Status -->
-    <header class="mobile-header">
-      <div class="brand">
-        <span class="brand-icon">🎈</span>
-        <span class="brand-title">Let's Pang!</span>
-      </div>
-      <div id="connection-pill" class="status-pill status-disconnected">
-        <span class="status-dot"></span>
-        <span id="connection-text" class="status-label">연결 중...</span>
-      </div>
-    </header>
-
-    <!-- 1. LOBBY VIEW (Mobile Optimized) -->
-    <main id="view-lobby" class="view-panel active">
-      <div class="hero-section">
-        <h1 class="game-logo" id="main-title">
-          <span class="logo-text-top">LET'S</span>
-          <span class="logo-text-bottom">PANG! 💥</span>
-        </h1>
-        <p class="hero-tagline">회원가입 없이 4자리 번호로 폰 대전!</p>
-      </div>
-
-      <div class="lobby-card glass-panel">
-        <!-- Nickname setup -->
-        <div class="input-group">
-          <label for="nickname-input" class="field-label">내 닉네임</label>
-          <div class="input-with-button">
-            <input type="text" id="nickname-input" class="custom-input" placeholder="닉네임 입력" maxlength="8" autocomplete="off" autocorrect="off">
-            <button type="button" id="btn-random-nickname" class="secondary-btn" title="랜덤 닉네임">
-              🎲 랜덤
-            </button>
-          </div>
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>울트라 러프 컷 (Ultra Rough Cut)</title>
+    <link rel="stylesheet" href="/src/style.css" />
+  </head>
+  <body>
+    <div id="app">
+      <header class="topbar">
+        <div class="brand">
+          <span class="logo-dot"></span>
+          <h1>울트라 러프 컷 <small>Ultra Rough Cut</small></h1>
+          <span class="badge local-badge">100% 로컬 처리 · 외부 전송 0B</span>
         </div>
-
-        <!-- Mobile Action Tabs / Stack -->
-        <div class="mobile-actions-stack">
-          <!-- Create Room -->
-          <button type="button" id="btn-create-room" class="primary-btn btn-touch-lg">
-            <span class="btn-emoji">🚀</span>
-            <div class="btn-text-col">
-              <span class="btn-main-text">새 방 만들기</span>
-              <span class="btn-sub-text">새 4자리 코드를 만들고 친구를 초대해요</span>
-            </div>
-          </button>
-
-          <div class="or-divider">
-            <span>또는 방 번호로 바로 들어가기</span>
-          </div>
-
-          <!-- Join Room Input -->
-          <div class="join-box">
-            <input type="text" id="room-code-input" class="custom-input code-input" placeholder="4자리 방 번호" maxlength="5" inputmode="numeric" pattern="[0-9]*" autocomplete="off">
-            <button type="button" id="btn-join-room" class="accent-btn btn-touch-md">
-              <span>입장 🔑</span>
-            </button>
-          </div>
+        <div class="env-notice">
+          권장 환경: 데스크톱 PC (Chrome / Edge) · 촬영 권장: 1080p 30fps H.264
         </div>
-
-        <!-- Quick Rule Chips -->
-        <div class="mobile-rule-chips">
-          <div class="chip">⚡ 가입 없는 초고속 매칭</div>
-          <div class="chip">🎨 잉크 피격 시야 방해</div>
-          <div class="chip">📱 폰 흔들어 잉크 털기</div>
-          <div class="chip">👥 2~4인 실시간 대전</div>
-        </div>
-      </div>
-    </main>
-
-    <!-- 2. ROOM WAITING LOBBY (Mobile Optimized) -->
-    <section id="view-room" class="view-panel" aria-hidden="true">
-      <div class="room-card glass-panel">
-        <div class="mobile-room-top">
-          <div class="room-title-row">
-            <span class="room-badge">게임 대기실</span>
-            <button type="button" id="btn-leave-room" class="ghost-btn-sm">
-              🚪 나가기
-            </button>
-          </div>
-
-          <div class="room-code-hero">
-            <span class="code-label">방 번호</span>
-            <span id="display-room-code" class="code-number">----</span>
-            <div class="code-buttons-row">
-              <button type="button" id="btn-copy-code" class="copy-pill-btn">
-                📋 <span id="copy-tooltip">코드 복사</span>
-              </button>
-              <button type="button" id="btn-share-room" class="share-pill-btn">
-                📢 <span id="share-tooltip">친구에게 공유</span>
-              </button>
-            </div>
-          </div>
-        </div>
-
-        <div class="roster-section">
-          <div class="roster-header-row">
-            <span class="roster-title">참가자</span>
-            <span class="roster-count"><span id="player-count">1</span>/4명</span>
-          </div>
-          <div id="player-grid" class="player-grid-mobile">
-            <!-- Dynamic 4 player slots -->
-          </div>
-        </div>
-
-        <div class="room-bottom-controls">
-          <div id="host-controls" class="control-box">
-            <button type="button" id="btn-start-game" class="primary-btn btn-touch-lg pulse-btn" disabled>
-              <span>🎮 게임 시작하기</span>
-            </button>
-            <p id="start-hint" class="hint-text">최소 2명이 모여야 시작할 수 있어요 (친구 초대 중)</p>
-          </div>
-
-          <div id="guest-controls" class="control-box hidden">
-            <div class="waiting-card">
-              <div class="waiting-spinner"></div>
-              <p class="waiting-text">방장님이 시작하기를 기다리고 있어요...</p>
-            </div>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <!-- 3. IN-GAME ARENA (Mobile AR Splatfight Battle) -->
-    <section id="view-game" class="view-panel" aria-hidden="true">
-      <!-- Splatfight Match Header (Blue vs Red) -->
-      <header class="splat-match-header">
-        <div class="team-badge-box team-blue">
-          <span class="team-name">BLUE</span>
-          <span id="score-blue" class="score-val">0</span>
-        </div>
-
-        <div class="match-center-col">
-          <div class="timer-box">
-            <span id="match-timer">02:30</span>
-          </div>
-          <div class="ammo-container">
-            <span class="ammo-label">PAINT AMMO</span>
-            <div class="ammo-meter-bar">
-              <div id="ammo-fill" class="ammo-fill" style="width: 100%;"></div>
-            </div>
-          </div>
-        </div>
-
-        <div class="team-badge-box team-red">
-          <span class="team-name">RED</span>
-          <span id="score-red" class="score-val">0</span>
-        </div>
-
-        <button type="button" id="btn-exit-game" class="exit-corner-btn" title="나가기">✕</button>
       </header>
 
-      <!-- Hit Feed Banner -->
-      <div id="hit-feed" class="hit-feed-banner hidden"></div>
+      <main class="workspace">
+        <!-- 좌측 패널: 파일 로드 & 설정 -->
+        <aside class="panel left-panel">
+          <section class="card">
+            <h2>1. 로컬 영상 불러오기</h2>
+            <div id="dropZone" class="drop-zone">
+              <p>MP4 영상 여러 개를 드래그하거나 클릭해서 선택하세요</p>
+              <span class="sub">파일은 서버로 업로드되지 않고 브라우저 메모리 스트리밍으로만 처리됩니다.</span>
+              <input id="videoInput" type="file" accept="video/mp4,video/quicktime,video/webm,video/*" multiple hidden />
+            </div>
+            <div id="fileSummary" class="file-summary hidden">
+              <span>총 <strong id="fileCount">0</strong>개 파일</span>
+              <span>전체 길이 <strong id="totalDuration">00:00:00</strong></span>
+            </div>
+            <ul id="fileList" class="file-list"></ul>
+          </section>
 
-      <div class="mobile-canvas-container" id="arena-container">
-        <!-- Corner Paint Splatter Graphics -->
-        <div class="corner-paint corner-tl"></div>
-        <div class="corner-paint corner-tr"></div>
-        <div class="corner-paint corner-bl"></div>
+          <section class="card">
+            <h2>2. 목표 길이 & 말 끊김 회피</h2>
+            <div class="target-buttons" id="targetButtons">
+              <button type="button" class="target-btn active" data-minutes="3">3분</button>
+              <button type="button" class="target-btn" data-minutes="5">5분</button>
+              <button type="button" class="target-btn" data-minutes="7">7분</button>
+              <button type="button" class="target-btn" data-minutes="9">9분</button>
+            </div>
+            <div class="option-row">
+              <label for="clipLengthSelect">클립당 기본 길이</label>
+              <select id="clipLengthSelect">
+                <option value="4">4초</option>
+                <option value="6" selected>6초</option>
+                <option value="8">8초</option>
+                <option value="10">10초</option>
+              </select>
+            </div>
+            <div class="option-row checkbox-row">
+              <label>
+                <input type="checkbox" id="silenceSnapCheck" checked />
+                오디오 파형 스캔으로 말 끊김 회피 (조용한 지점 스냅)
+              </label>
+            </div>
+            <button type="button" id="analyzeBtn" class="primary-btn" disabled>
+              자동 컷 계산 시작
+            </button>
+            <div id="analyzeStatus" class="status-text">영상을 먼저 불러오세요.</div>
+          </section>
 
-        <!-- Hidden Camera Stream -->
-        <video id="camera-video" playsinline muted autoplay style="display:none;"></video>
+          <section class="card">
+            <h2>3. 캐릭터 얼굴 교체 (원근감 합성)</h2>
+            <div class="face-controls">
+              <div class="face-preview-wrap">
+                <img id="characterPreview" alt="캐릭터 얼굴" />
+              </div>
+              <div class="face-actions">
+                <label class="secondary-btn upload-label">
+                  캐릭터 PNG 선택
+                  <input id="characterInput" type="file" accept="image/png,image/webp,image/jpeg" hidden />
+                </label>
+                <div class="option-row checkbox-row">
+                  <label>
+                    <input type="checkbox" id="faceReplaceCheck" checked />
+                    실시간 원근 얼굴 교체 활성화
+                  </label>
+                </div>
+                <div class="option-row">
+                  <label for="faceScaleRange">크기 배율 (<span id="faceScaleVal">1.35</span>x)</label>
+                  <input id="faceScaleRange" type="range" min="0.8" max="2.2" step="0.05" value="1.35" />
+                </div>
+              </div>
+            </div>
+            <div id="faceEngineStatus" class="status-text">얼굴 추적 모델 대기 중...</div>
+          </section>
+        </aside>
 
-        <!-- 60fps Fullscreen Viewfinder Canvas -->
-        <canvas id="game-canvas"></canvas>
-
-        <!-- Camera Permission / Start Prompt -->
-        <div id="camera-prompt-overlay" class="camera-prompt-overlay">
-          <div class="prompt-icon">📷</div>
-          <h3 class="prompt-title">배틀 카메라 켜기</h3>
-          <p class="prompt-desc">상대 플레이어를 비추고 조준하려면 후면 카메라 권한을 허용해 주세요!</p>
-          <button type="button" id="btn-start-camera" class="primary-btn btn-touch-md">
-            <span>배틀 카메라 시작 🚀</span>
-          </button>
-        </div>
-
-        <!-- Target Lock Badge (Red / Blue Opponent) -->
-        <div id="lock-badge-top" class="target-locked-banner target-red-theme hidden">
-          <span>TARGET LOCKED</span>
-        </div>
-
-        <div id="lock-badge-bottom" class="target-locked-banner-bottom target-red-theme hidden">
-          <span id="lock-bottom-text">TARGET LOCKED (RED TEAM)</span>
-        </div>
-
-        <!-- Ink Splatter Overlay -->
-        <div id="ink-overlay" class="ink-overlay"></div>
-
-        <!-- Shake & Tap Guide -->
-        <div id="ink-shake-guide" class="shake-guide hidden">
-          <span>📱 폰을 흔들거나 화면을 터치해 잉크를 털어내세요!</span>
-        </div>
-
-        <!-- Splatfight Dripping FIRE! Button -->
-        <button type="button" id="btn-fire" class="splat-fire-btn" aria-label="FIRE! (발사!)">
-          <div class="fire-btn-body">
-            <span class="fire-main-txt">FIRE!</span>
-            <span class="fire-sub-txt">(발사!)</span>
+        <!-- 우측 패널: 실시간 프리뷰 & 컷 타임라인 -->
+        <section class="panel right-panel">
+          <div class="preview-card">
+            <div class="preview-header">
+              <span id="currentCutLabel">프리뷰 대기 중</span>
+              <span id="previewTime">00:00.0 / 00:00.0</span>
+            </div>
+            <div class="canvas-stage">
+              <video id="sourceVideo" playsinline muted crossOrigin="anonymous" hidden></video>
+              <canvas id="previewCanvas" width="1280" height="720"></canvas>
+              <div id="emptyOverlay" class="empty-overlay">
+                영상을 불러온 뒤 자동 컷 계산을 실행하면<br />
+                원근감 캐릭터 얼굴이 합성된 프리뷰를 바로 확인할 수 있습니다.
+              </div>
+            </div>
+            <div class="player-bar">
+              <button type="button" id="playCutBtn" class="secondary-btn" disabled>▶ 선택 컷 재생</button>
+              <button type="button" id="playAllBtn" class="secondary-btn" disabled>⏭ 전체 컷 연속 재생</button>
+              <button type="button" id="pauseBtn" class="secondary-btn" disabled>⏸ 일시정지</button>
+              <label class="mute-toggle">
+                <input type="checkbox" id="muteCheck" />
+                음소거
+              </label>
+              <span class="export-hint">※ 1차 프로토타입: 프리뷰 검증용 (MP4 내보내기 다음 단계)</span>
+            </div>
           </div>
-          <div class="drip-container">
-            <span class="paint-drip drip-left"></span>
-            <span class="paint-drip drip-mid"></span>
-            <span class="paint-drip drip-right"></span>
+
+          <div class="timeline-card">
+            <div class="timeline-header">
+              <h2>자동 생성된 컷 타임라인</h2>
+              <span id="cutSummary">0개 컷 · 예상 길이 00:00</span>
+            </div>
+            <div id="timelineBar" class="timeline-bar"></div>
+            <div id="cutList" class="cut-list"></div>
           </div>
-        </button>
-      </div>
+        </section>
+      </main>
+    </div>
 
-      <!-- Mobile In-Game Bottom Bar -->
-      <footer class="mobile-game-footer">
-        <button type="button" id="btn-switch-camera" class="sub-action-pill" title="카메라 전환">
-          🔄 전/후면 전환
-        </button>
-        <div class="my-info-pill">
-          <span id="my-team-badge" class="my-team-tag">내 팀: BLUE</span>
-          <span id="ai-status-pill" class="ai-status-pill">AI 준비 중...</span>
-        </div>
-        <button type="button" id="btn-test-splatter" class="splat-test-pill">
-          🎨 피격 테스트
-        </button>
-      </footer>
-    </section>
-
-    <!-- Global Toast Notification -->
-    <div id="toast" class="toast-box hidden" role="alert"></div>
-  </div>
-
-  <script type="module" src="/src/main.js"></script>
-</body>
+    <script type="module" src="/src/main.js"></script>
+  </body>
 </html>
