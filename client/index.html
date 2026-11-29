@@ -136,6 +136,15 @@
                   <option value="720p">720p (초고속)</option>
                   <option value="original">원본 해상도</option>
                 </select>
+                <select id="exportFpsSelect" class="resolution-select" title="프레임레이트">
+                  <option value="30" selected>30p (표준)</option>
+                  <option value="24">24p (시네마)</option>
+                </select>
+                <select id="exportQualitySelect" class="resolution-select" title="코덱 및 화질">
+                  <option value="h264-high" selected>H.264 고화질 (12M)</option>
+                  <option value="hevc">H.265 우선 (고효율)</option>
+                  <option value="h264-std">H.264 표준 (6M)</option>
+                </select>
                 <button type="button" id="exportMp4Btn" class="export-btn" disabled>⬇ MP4 내보내기</button>
                 <button type="button" id="cancelExportBtn" class="cancel-btn hidden">✕ 취소</button>
               </div>

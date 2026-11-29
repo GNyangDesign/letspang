@@ -7,8 +7,7 @@
 import { createFile as createMP4File, DataStream, Endianness } from 'mp4box';
 import { Muxer, ArrayBufferTarget } from 'mp4-muxer';
 
-const TARGET_FPS = 30;
-const FRAME_DURATION_US = Math.round(1_000_000 / TARGET_FPS);
+const DEFAULT_FPS = 30;
 
 function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
@@ -167,6 +166,8 @@ async function processVideoCutFast({
   characterImg,
   faceScale,
   faceHoldMs,
+  fps = DEFAULT_FPS,
+  frameDurationUs = Math.round(1_000_000 / fps),
   signal,
   onFrameProgress,
 }) {
@@ -200,7 +201,7 @@ async function processVideoCutFast({
 
   const cutStartUs = Math.round(((startTs - baseCts) / timescale) * 1_000_000);
   const cutEndUs = Math.round(((endTs - baseCts) / timescale) * 1_000_000);
-  let lastEncodedRelUs = -FRAME_DURATION_US;
+  let lastEncodedRelUs = -frameDurationUs;
   let encodedCount = 0;
 
   const decodedFrames = [];
@@ -230,7 +231,7 @@ async function processVideoCutFast({
       const frame = decodedFrames.shift();
       try {
         const relUs = Math.max(0, frame.timestamp - cutStartUs);
-        if (relUs - lastEncodedRelUs < FRAME_DURATION_US * 0.65) {
+        if (relUs - lastEncodedRelUs < frameDurationUs * 0.65) {
           continue;
         }
         lastEncodedRelUs = relUs;
@@ -256,7 +257,7 @@ async function processVideoCutFast({
         const outTs = timelineOffsetUs + relUs;
         const outFrame = new window.VideoFrame(canvas, {
           timestamp: outTs,
-          duration: FRAME_DURATION_US,
+          duration: frameDurationUs,
         });
         videoEncoder.encode(outFrame, { keyFrame: encodedCount === 0 || encodedCount % 60 === 0 });
         outFrame.close();
@@ -333,7 +334,7 @@ async function processVideoCutFast({
   }
 
   return {
-    durationUs: encodedCount > 0 ? Math.max(FRAME_DURATION_US, lastEncodedRelUs + FRAME_DURATION_US) : 0,
+    durationUs: encodedCount > 0 ? Math.max(frameDurationUs, lastEncodedRelUs + frameDurationUs) : 0,
     encodedCount,
   };
 }
@@ -492,6 +493,8 @@ async function processVideoCutFallback({
   characterImg,
   faceScale,
   faceHoldMs,
+  fps = DEFAULT_FPS,
+  frameDurationUs = Math.round(1_000_000 / fps),
   signal,
   onFrameProgress,
 }) {
@@ -506,13 +509,13 @@ async function processVideoCutFallback({
     video.onerror = () => reject(new Error('폴백 비디오 로드 실패'));
   });
 
-  const totalFrames = Math.max(1, Math.round(cut.duration * TARGET_FPS));
+  const totalFrames = Math.max(1, Math.round(cut.duration * fps));
   let encodedCount = 0;
 
   try {
     for (let f = 0; f < totalFrames; f++) {
       throwIfAborted(signal);
-      const t = Math.min(cut.end, cut.start + f / TARGET_FPS);
+      const t = Math.min(cut.end, cut.start + f / fps);
 
       await new Promise((resolve) => {
         const timer = setTimeout(resolve, 1500);
@@ -543,8 +546,8 @@ async function processVideoCutFallback({
       }
 
       const outFrame = new window.VideoFrame(canvas, {
-        timestamp: timelineOffsetUs + f * FRAME_DURATION_US,
-        duration: FRAME_DURATION_US,
+        timestamp: timelineOffsetUs + f * frameDurationUs,
+        duration: frameDurationUs,
       });
       videoEncoder.encode(outFrame, { keyFrame: f === 0 || f % 60 === 0 });
       outFrame.close();
@@ -557,25 +560,63 @@ async function processVideoCutFallback({
   }
 
   return {
-    durationUs: encodedCount * FRAME_DURATION_US,
+    durationUs: encodedCount * frameDurationUs,
     encodedCount,
   };
 }
 
-async function selectVideoEncoderConfig(outW, outH, hardwareAcceleration) {
-  const codecCandidates = ['avc1.420028', 'avc1.4d0028', 'avc1.640028', 'avc1.42001f'];
-  for (const codec of codecCandidates) {
+async function selectVideoEncoderConfig(outW, outH, hardwareAcceleration, fps, qualityPreset) {
+  const is1080Plus = outH >= 1080;
+
+  // H.265 (HEVC) 우선 시도 옵션
+  if (qualityPreset === 'hevc') {
+    const hevcCandidates = ['hvc1.1.6.L120.B0', 'hev1.1.6.L120.B0', 'hvc1.1.6.L93.B0'];
+    const hevcBitrate = is1080Plus ? 10_000_000 : 5_500_000;
+    for (const codec of hevcCandidates) {
+      const cfg = {
+        codec,
+        width: outW,
+        height: outH,
+        bitrate: hevcBitrate,
+        framerate: fps,
+        hardwareAcceleration,
+      };
+      try {
+        const res = await window.VideoEncoder.isConfigSupported(cfg);
+        if (res.supported) return { config: cfg, muxerCodec: 'hevc' };
+      } catch {
+        // try next
+      }
+    }
+  }
+
+  // H.264 (AVC): 고화질은 High Profile(avc1.640028) 우선, 표준은 호환성 우선
+  const avcCandidates =
+    qualityPreset === 'h264-std'
+      ? ['avc1.420028', 'avc1.4d0028', 'avc1.640028', 'avc1.42001f']
+      : ['avc1.640028', 'avc1.4d0028', 'avc1.420028', 'avc1.42001f'];
+
+  const avcBitrate =
+    qualityPreset === 'h264-std'
+      ? is1080Plus
+        ? 6_000_000
+        : 3_500_000
+      : is1080Plus
+        ? 12_000_000
+        : 7_000_000;
+
+  for (const codec of avcCandidates) {
     const cfg = {
       codec,
       width: outW,
       height: outH,
-      bitrate: outH >= 1080 ? 6_000_000 : 3_500_000,
-      framerate: TARGET_FPS,
+      bitrate: avcBitrate,
+      framerate: fps,
       hardwareAcceleration,
     };
     try {
       const res = await window.VideoEncoder.isConfigSupported(cfg);
-      if (res.supported) return cfg;
+      if (res.supported) return { config: cfg, muxerCodec: 'avc' };
     } catch {
       // try next
     }
@@ -588,6 +629,8 @@ async function runExportPass({
   cuts,
   outW,
   outH,
+  fps,
+  qualityPreset,
   mediaMap,
   enableAudio,
   audioSampleRate,
@@ -602,16 +645,23 @@ async function runExportPass({
   signal,
   onProgress,
 }) {
-  const selectedVideoConfig = await selectVideoEncoderConfig(outW, outH, hardwareAcceleration);
-  if (!selectedVideoConfig) {
-    throw new Error(`H.264 인코더(${hardwareAcceleration})를 초기화할 수 없습니다.`);
+  const selected = await selectVideoEncoderConfig(
+    outW,
+    outH,
+    hardwareAcceleration,
+    fps,
+    qualityPreset
+  );
+  if (!selected) {
+    throw new Error(`비디오 인코더(${hardwareAcceleration})를 초기화할 수 없습니다.`);
   }
+  const frameDurationUs = Math.round(1_000_000 / fps);
 
   const target = new ArrayBufferTarget();
   const muxer = new Muxer({
     target,
     video: {
-      codec: 'avc',
+      codec: selected.muxerCodec,
       width: outW,
       height: outH,
     },
@@ -637,7 +687,7 @@ async function runExportPass({
       encodeError = err;
     },
   });
-  videoEncoder.configure(selectedVideoConfig);
+  videoEncoder.configure(selected.config);
 
   let audioEncoder = null;
   if (enableAudio) {
@@ -693,6 +743,10 @@ async function runExportPass({
             characterImg,
             faceScale,
             faceHoldMs,
+          fps,
+          frameDurationUs,
+            fps,
+            frameDurationUs,
             signal,
             onFrameProgress: (p) => {
               onProgress?.({
@@ -721,6 +775,8 @@ async function runExportPass({
           characterImg,
           faceScale,
           faceHoldMs,
+          fps,
+          frameDurationUs,
           signal,
           onFrameProgress: (p) => {
             onProgress?.({
@@ -783,6 +839,8 @@ export async function exportCutsToMp4({
   videos,
   cuts,
   resolution = '1080p',
+  fps = DEFAULT_FPS,
+  qualityPreset = 'h264-high',
   faceEngine,
   faceReplaceEnabled,
   characterImg,
@@ -855,6 +913,8 @@ export async function exportCutsToMp4({
     cuts,
     outW,
     outH,
+    fps,
+    qualityPreset,
     mediaMap,
     enableAudio,
     audioSampleRate,
@@ -884,6 +944,7 @@ export async function exportCutsToMp4({
     });
     return await runExportPass({
       ...baseParams,
+      qualityPreset: qualityPreset === 'hevc' ? 'h264-high' : qualityPreset,
       hardwareAcceleration: 'prefer-software',
       forceFallbackVideo: false,
     });
