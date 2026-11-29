@@ -10,7 +10,6 @@ const state = {
   activeCutIndex: -1,
   playAllMode: false,
   faceReplaceEnabled: true,
-  auxDetectorEnabled: true,
   faceScale: 1.35,
   characterImg: createDefaultCharacterImage(),
 };
@@ -35,7 +34,6 @@ const analyzeStatus = document.getElementById('analyzeStatus');
 const characterPreview = document.getElementById('characterPreview');
 const characterInput = document.getElementById('characterInput');
 const faceReplaceCheck = document.getElementById('faceReplaceCheck');
-const auxDetectorCheck = document.getElementById('auxDetectorCheck');
 const faceScaleRange = document.getElementById('faceScaleRange');
 const faceScaleVal = document.getElementById('faceScaleVal');
 const faceEngineStatus = document.getElementById('faceEngineStatus');
@@ -181,10 +179,6 @@ characterInput.addEventListener('change', (e) => {
 
 faceReplaceCheck.addEventListener('change', (e) => {
   state.faceReplaceEnabled = e.target.checked;
-});
-
-auxDetectorCheck.addEventListener('change', (e) => {
-  state.auxDetectorEnabled = e.target.checked;
 });
 
 faceScaleRange.addEventListener('input', (e) => {
@@ -347,7 +341,6 @@ exportMp4Btn.addEventListener('click', async () => {
       resolution: exportResolutionSelect.value,
       faceEngine,
       faceReplaceEnabled: state.faceReplaceEnabled,
-      useAuxDetector: state.auxDetectorEnabled,
       characterImg: state.characterImg,
       faceScale: state.faceScale,
       signal: exportAbortController.signal,
@@ -399,13 +392,7 @@ function renderLoop() {
   const cut = state.cuts[state.activeCutIndex];
   if (cut && sourceVideo.readyState >= 2) {
     if (state.faceReplaceEnabled) {
-      faceEngine.renderFrame(
-        ctx,
-        sourceVideo,
-        state.characterImg,
-        state.faceScale,
-        state.auxDetectorEnabled
-      );
+      faceEngine.renderFrame(ctx, sourceVideo, state.characterImg, state.faceScale);
     } else {
       ctx.drawImage(sourceVideo, 0, 0, previewCanvas.width, previewCanvas.height);
     }

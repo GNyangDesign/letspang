@@ -164,7 +164,6 @@ async function processVideoCutFast({
   videoEncoder,
   faceEngine,
   faceReplaceEnabled,
-  useAuxDetector,
   characterImg,
   faceScale,
   signal,
@@ -245,7 +244,7 @@ async function processVideoCutFast({
         );
 
         if (faceReplaceEnabled && faceEngine?.ready) {
-          faceEngine.overlayFacesOnCanvas(ctx, characterImg, faceScale, useAuxDetector);
+          faceEngine.overlayFacesOnCanvas(ctx, characterImg, faceScale);
         }
 
         while (videoEncoder.encodeQueueSize > 12) {
@@ -489,7 +488,6 @@ async function processVideoCutFallback({
   videoEncoder,
   faceEngine,
   faceReplaceEnabled,
-  useAuxDetector,
   characterImg,
   faceScale,
   signal,
@@ -534,7 +532,7 @@ async function processVideoCutFallback({
       );
 
       if (faceReplaceEnabled && faceEngine?.ready) {
-        faceEngine.overlayFacesOnCanvas(ctx, characterImg, faceScale, useAuxDetector);
+        faceEngine.overlayFacesOnCanvas(ctx, characterImg, faceScale);
       }
 
       while (videoEncoder.encodeQueueSize > 12) {
@@ -596,7 +594,6 @@ async function runExportPass({
   forceFallbackVideo,
   faceEngine,
   faceReplaceEnabled,
-  useAuxDetector,
   characterImg,
   faceScale,
   signal,
@@ -689,7 +686,6 @@ async function runExportPass({
             videoEncoder,
             faceEngine,
             faceReplaceEnabled,
-            useAuxDetector,
             characterImg,
             faceScale,
             signal,
@@ -717,7 +713,6 @@ async function runExportPass({
           videoEncoder,
           faceEngine,
           faceReplaceEnabled,
-          useAuxDetector,
           characterImg,
           faceScale,
           signal,
@@ -784,7 +779,6 @@ export async function exportCutsToMp4({
   resolution = '1080p',
   faceEngine,
   faceReplaceEnabled,
-  useAuxDetector,
   characterImg,
   faceScale,
   signal,
@@ -860,7 +854,6 @@ export async function exportCutsToMp4({
     audioChannels,
     faceEngine,
     faceReplaceEnabled,
-    useAuxDetector,
     characterImg,
     faceScale,
     signal,
