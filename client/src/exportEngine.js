@@ -1,6 +1,8 @@
 /**
  * 울트라 러프 컷 - WebCodecs + mp4box + mp4-muxer 로컬 MP4 내보내기 엔진
  * COOP/COEP 헤더 없이 GPU 하드웨어 가속으로 대용량 MP4 컷 구간만 스트리밍 인코딩
+ * - 고속 경로(mp4box + VideoDecoder) 실패/0프레임 시 호환 모드(<video> 시크) 자동 폴백
+ * - 하드웨어 인코더 실패 시 소프트웨어 H.264 인코더 자동 재시도
  */
 import { createFile as createMP4File, DataStream, Endianness } from 'mp4box';
 import { Muxer, ArrayBufferTarget } from 'mp4-muxer';
@@ -151,7 +153,7 @@ function drawContain(ctx, source, srcW, srcH, dstW, dstH) {
 
 /**
  * MP4 고속 경로: 컷 1개의 비디오 구간만 키프레임부터 부분 디코딩 → 얼굴 합성 → 인코딩
- * 반환값: 이 컷에서 실제 인코딩된 출력 길이(마이크로초)
+ * 반환값: { durationUs, encodedCount }
  */
 async function processVideoCutFast({
   media,
@@ -168,17 +170,20 @@ async function processVideoCutFast({
   onFrameProgress,
 }) {
   const { samples, timescale, config } = media.video;
-  const startTs = cut.start * timescale;
-  const endTs = cut.end * timescale;
+  const baseCts = samples[0]?.cts || 0;
+  const startTs = baseCts + cut.start * timescale;
+  const endTs = baseCts + cut.end * timescale;
 
   // 컷 시작 지점 이전 가장 가까운 키프레임(is_sync) 탐색
-  let firstInRangeIdx = 0;
+  let firstInRangeIdx = -1;
   for (let i = 0; i < samples.length; i++) {
     if (samples[i].cts >= startTs) {
       firstInRangeIdx = i;
       break;
     }
   }
+  if (firstInRangeIdx === -1) return { durationUs: 0, encodedCount: 0 };
+
   let syncIdx = firstInRangeIdx;
   while (syncIdx > 0 && !samples[syncIdx].is_sync) {
     syncIdx--;
@@ -190,10 +195,10 @@ async function processVideoCutFast({
     endIdx++;
   }
   const targetSamples = samples.slice(syncIdx, endIdx);
-  if (targetSamples.length === 0) return 0;
+  if (targetSamples.length === 0) return { durationUs: 0, encodedCount: 0 };
 
-  const cutStartUs = Math.round(cut.start * 1_000_000);
-  const cutEndUs = Math.round(cut.end * 1_000_000);
+  const cutStartUs = Math.round(((startTs - baseCts) / timescale) * 1_000_000);
+  const cutEndUs = Math.round(((endTs - baseCts) / timescale) * 1_000_000);
   let lastEncodedRelUs = -FRAME_DURATION_US;
   let encodedCount = 0;
 
@@ -203,7 +208,7 @@ async function processVideoCutFast({
   const decoder = new window.VideoDecoder({
     output: (frame) => {
       const ts = frame.timestamp;
-      if (ts < cutStartUs - 5000 || ts > cutEndUs) {
+      if (ts < cutStartUs - 20_000 || ts > cutEndUs + 20_000) {
         frame.close();
         return;
       }
@@ -217,7 +222,6 @@ async function processVideoCutFast({
   decoder.configure(config);
 
   const flushDecodedQueue = async () => {
-    // PTS 순서 정렬 (B-frame 역전 방지)
     decodedFrames.sort((a, b) => a.timestamp - b.timestamp);
 
     while (decodedFrames.length > 0) {
@@ -225,7 +229,6 @@ async function processVideoCutFast({
       const frame = decodedFrames.shift();
       try {
         const relUs = Math.max(0, frame.timestamp - cutStartUs);
-        // 30fps 이상 고프레임(60fps 등) 원본일 경우 30fps에 맞춰 자연스럽게 간격 필터링
         if (relUs - lastEncodedRelUs < FRAME_DURATION_US * 0.65) {
           continue;
         }
@@ -265,7 +268,6 @@ async function processVideoCutFast({
   };
 
   try {
-    // 샘플들을 6MB 단위 배치로 file.slice() 읽기 (메모리 OOM 방지)
     let batchStart = 0;
     while (batchStart < targetSamples.length) {
       throwIfAborted(signal);
@@ -301,7 +303,7 @@ async function processVideoCutFast({
         decoder.decode(
           new window.EncodedVideoChunk({
             type: s.is_sync ? 'key' : 'delta',
-            timestamp: Math.round((s.cts / timescale) * 1_000_000),
+            timestamp: Math.round(((s.cts - baseCts) / timescale) * 1_000_000),
             duration: Math.round((s.duration / timescale) * 1_000_000),
             data,
           })
@@ -316,6 +318,7 @@ async function processVideoCutFast({
     }
 
     await decoder.flush();
+    if (decoderError) throw decoderError;
     await flushDecodedQueue();
   } finally {
     while (decodedFrames.length > 0) {
@@ -328,7 +331,10 @@ async function processVideoCutFast({
     }
   }
 
-  return Math.max(0, lastEncodedRelUs + FRAME_DURATION_US);
+  return {
+    durationUs: encodedCount > 0 ? Math.max(FRAME_DURATION_US, lastEncodedRelUs + FRAME_DURATION_US) : 0,
+    encodedCount,
+  };
 }
 
 /**
@@ -346,8 +352,9 @@ async function processAudioCutFast({
   if (!media?.audio || !audioEncoder) return;
 
   const { samples, timescale, config } = media.audio;
-  const startTs = cut.start * timescale;
-  const endTs = cut.end * timescale;
+  const baseCts = samples[0]?.cts || 0;
+  const startTs = baseCts + cut.start * timescale;
+  const endTs = baseCts + cut.end * timescale;
 
   const targetSamples = [];
   for (let i = 0; i < samples.length; i++) {
@@ -384,7 +391,7 @@ async function processAudioCutFast({
       decoder.decode(
         new window.EncodedAudioChunk({
           type: 'key',
-          timestamp: Math.round((s.cts / timescale) * 1_000_000),
+          timestamp: Math.round(((s.cts - baseCts) / timescale) * 1_000_000),
           duration: Math.round((s.duration / timescale) * 1_000_000),
           data: sliceBytes.subarray(rel, rel + s.size),
         })
@@ -447,7 +454,8 @@ async function processAudioCutFast({
 }
 
 /**
- * 폴백 경로 (WebM 등 비-MP4 포맷용): <video> 시크 기반 프레임 캡처 → VideoEncoder
+ * 폴백 경로 (호환 모드): <video> 시크 기반 프레임 캡처 → VideoEncoder
+ * 반환값: { durationUs, encodedCount }
  */
 async function processVideoCutFallback({
   cut,
@@ -465,6 +473,7 @@ async function processVideoCutFallback({
   const video = document.createElement('video');
   video.muted = true;
   video.playsInline = true;
+  video.preload = 'auto';
   video.src = cut.url;
 
   await new Promise((resolve, reject) => {
@@ -473,13 +482,19 @@ async function processVideoCutFallback({
   });
 
   const totalFrames = Math.max(1, Math.round(cut.duration * TARGET_FPS));
+  let encodedCount = 0;
+
   try {
     for (let f = 0; f < totalFrames; f++) {
       throwIfAborted(signal);
       const t = Math.min(cut.end, cut.start + f / TARGET_FPS);
 
       await new Promise((resolve) => {
-        const onSeeked = () => resolve();
+        const timer = setTimeout(resolve, 1500);
+        const onSeeked = () => {
+          clearTimeout(timer);
+          resolve();
+        };
         video.addEventListener('seeked', onSeeked, { once: true });
         video.currentTime = t;
       });
@@ -498,6 +513,7 @@ async function processVideoCutFallback({
       }
 
       while (videoEncoder.encodeQueueSize > 12) {
+        throwIfAborted(signal);
         await sleep(10);
       }
 
@@ -507,6 +523,7 @@ async function processVideoCutFallback({
       });
       videoEncoder.encode(outFrame, { keyFrame: f === 0 || f % 60 === 0 });
       outFrame.close();
+      encodedCount++;
       onFrameProgress?.((f + 1) / totalFrames);
     }
   } finally {
@@ -514,7 +531,220 @@ async function processVideoCutFallback({
     video.load();
   }
 
-  return totalFrames * FRAME_DURATION_US;
+  return {
+    durationUs: encodedCount * FRAME_DURATION_US,
+    encodedCount,
+  };
+}
+
+async function selectVideoEncoderConfig(outW, outH, hardwareAcceleration) {
+  const codecCandidates = ['avc1.420028', 'avc1.4d0028', 'avc1.640028', 'avc1.42001f'];
+  for (const codec of codecCandidates) {
+    const cfg = {
+      codec,
+      width: outW,
+      height: outH,
+      bitrate: outH >= 1080 ? 6_000_000 : 3_500_000,
+      framerate: TARGET_FPS,
+      hardwareAcceleration,
+    };
+    try {
+      const res = await window.VideoEncoder.isConfigSupported(cfg);
+      if (res.supported) return cfg;
+    } catch {
+      // try next
+    }
+  }
+  return null;
+}
+
+async function runExportPass({
+  videos,
+  cuts,
+  outW,
+  outH,
+  mediaMap,
+  enableAudio,
+  audioSampleRate,
+  audioChannels,
+  hardwareAcceleration,
+  forceFallbackVideo,
+  faceEngine,
+  faceReplaceEnabled,
+  characterImg,
+  faceScale,
+  signal,
+  onProgress,
+}) {
+  const selectedVideoConfig = await selectVideoEncoderConfig(outW, outH, hardwareAcceleration);
+  if (!selectedVideoConfig) {
+    throw new Error(`H.264 인코더(${hardwareAcceleration})를 초기화할 수 없습니다.`);
+  }
+
+  const target = new ArrayBufferTarget();
+  const muxer = new Muxer({
+    target,
+    video: {
+      codec: 'avc',
+      width: outW,
+      height: outH,
+    },
+    audio: enableAudio
+      ? {
+          codec: 'aac',
+          numberOfChannels: audioChannels,
+          sampleRate: audioSampleRate,
+        }
+      : undefined,
+    fastStart: 'in-memory',
+  });
+
+  let encodeError = null;
+  let muxedVideoChunks = 0;
+
+  const videoEncoder = new window.VideoEncoder({
+    output: (chunk, meta) => {
+      muxedVideoChunks++;
+      muxer.addVideoChunk(chunk, meta);
+    },
+    error: (err) => {
+      encodeError = err;
+    },
+  });
+  videoEncoder.configure(selectedVideoConfig);
+
+  let audioEncoder = null;
+  if (enableAudio) {
+    audioEncoder = new window.AudioEncoder({
+      output: (chunk, meta) => muxer.addAudioChunk(chunk, meta),
+      error: () => {},
+    });
+    audioEncoder.configure({
+      codec: 'mp4a.40.2',
+      sampleRate: audioSampleRate,
+      numberOfChannels: audioChannels,
+      bitrate: 128_000,
+    });
+  }
+
+  const canvas = document.createElement('canvas');
+  canvas.width = outW;
+  canvas.height = outH;
+  const ctx = canvas.getContext('2d');
+
+  let timelineOffsetUs = 0;
+  let totalEncodedFrames = 0;
+
+  try {
+    for (let i = 0; i < cuts.length; i++) {
+      throwIfAborted(signal);
+      if (encodeError) throw encodeError;
+
+      const cut = cuts[i];
+      const media = mediaMap.get(cut.fileIndex);
+      const basePct = 5 + (i / cuts.length) * 90;
+      const stepPct = 90 / cuts.length;
+
+      onProgress?.({
+        percent: Math.round(basePct),
+        message: `컷 ${i + 1}/${cuts.length} 인코딩 중 (${cut.fileName})...`,
+      });
+
+      let cutResult = { durationUs: 0, encodedCount: 0 };
+
+      if (media && !forceFallbackVideo) {
+        try {
+          cutResult = await processVideoCutFast({
+            media,
+            cut,
+            timelineOffsetUs,
+            canvas,
+            ctx,
+            videoEncoder,
+            faceEngine,
+            faceReplaceEnabled,
+            characterImg,
+            faceScale,
+            signal,
+            onFrameProgress: (p) => {
+              onProgress?.({
+                percent: Math.round(basePct + p * stepPct * 0.85),
+                message: `컷 ${i + 1}/${cuts.length} 고속 인코딩 중...`,
+              });
+            },
+          });
+        } catch (err) {
+          if (err.name === 'AbortError') throw err;
+          console.warn(`컷 #${cut.id} 고속 디코딩 실패, 호환 모드로 전환:`, err);
+          cutResult = { durationUs: 0, encodedCount: 0 };
+        }
+      }
+
+      // 고속 경로에서 0프레임이거나 실패한 경우 즉시 호환 모드(<video> 시크)로 자동 폴백
+      if (cutResult.encodedCount === 0) {
+        cutResult = await processVideoCutFallback({
+          cut,
+          timelineOffsetUs,
+          canvas,
+          ctx,
+          videoEncoder,
+          faceEngine,
+          faceReplaceEnabled,
+          characterImg,
+          faceScale,
+          signal,
+          onFrameProgress: (p) => {
+            onProgress?.({
+              percent: Math.round(basePct + p * stepPct),
+              message: `컷 ${i + 1}/${cuts.length} 호환 모드 인코딩 중...`,
+            });
+          },
+        });
+      }
+
+      if (enableAudio && media?.audio) {
+        await processAudioCutFast({
+          media,
+          cut,
+          timelineOffsetUs,
+          audioEncoder,
+          targetSampleRate: audioSampleRate,
+          targetChannels: audioChannels,
+          signal,
+        });
+      }
+
+      totalEncodedFrames += cutResult.encodedCount;
+      timelineOffsetUs +=
+        cutResult.durationUs > 0 ? cutResult.durationUs : Math.round(cut.duration * 1_000_000);
+    }
+
+    onProgress?.({ percent: 97, message: '최종 MP4 파일 패키징 중...' });
+    await videoEncoder.flush();
+    if (audioEncoder) await audioEncoder.flush();
+
+    // flush 직후 비동기 인코더 오류 및 0청크 여부 검증 (colorSpace null 크래시 원천 차단)
+    if (encodeError) throw encodeError;
+    if (totalEncodedFrames === 0 || muxedVideoChunks === 0) {
+      throw new Error('인코딩된 비디오 프레임이 0개입니다.');
+    }
+
+    muxer.finalize();
+    const blob = new Blob([target.buffer], { type: 'video/mp4' });
+    onProgress?.({ percent: 100, message: `완료! (${(blob.size / (1024 * 1024)).toFixed(1)} MB)` });
+    return blob;
+  } finally {
+    try {
+      videoEncoder.close();
+    } catch {
+      // ignore
+    }
+    try {
+      audioEncoder?.close();
+    } catch {
+      // ignore
+    }
+  }
 }
 
 /**
@@ -556,7 +786,6 @@ export async function exportCutsToMp4({
 
   onProgress?.({ percent: 2, message: 'MP4 트랙 인덱스 분석 중...' });
 
-  // 사용된 파일들의 MP4 인덱스 파싱
   const usedFileIndices = [...new Set(cuts.map((c) => c.fileIndex))];
   const mediaMap = new Map();
   let audioSampleRate = 48000;
@@ -576,7 +805,6 @@ export async function exportCutsToMp4({
     }
   }
 
-  // AudioEncoder 지원 여부 확인
   let enableAudio = false;
   if (hasAnyAudio && typeof window.AudioEncoder !== 'undefined') {
     try {
@@ -592,170 +820,41 @@ export async function exportCutsToMp4({
     }
   }
 
-  // H.264 VideoEncoder 코덱 선택 (High Profile -> Main -> Baseline 순)
-  const codecCandidates = ['avc1.640028', 'avc1.4d0028', 'avc1.420028', 'avc1.42001f'];
-  let selectedVideoConfig = null;
-  for (const codec of codecCandidates) {
-    const cfg = {
-      codec,
-      width: outW,
-      height: outH,
-      bitrate: outH >= 1080 ? 6_000_000 : 3_500_000,
-      framerate: TARGET_FPS,
-      hardwareAcceleration: 'prefer-hardware',
-    };
-    try {
-      const res = await window.VideoEncoder.isConfigSupported(cfg);
-      if (res.supported) {
-        selectedVideoConfig = cfg;
-        break;
-      }
-    } catch {
-      // try next
-    }
-  }
-  if (!selectedVideoConfig) {
-    throw new Error('H.264 하드웨어/소프트웨어 인코더를 초기화할 수 없습니다.');
-  }
+  const baseParams = {
+    videos,
+    cuts,
+    outW,
+    outH,
+    mediaMap,
+    enableAudio,
+    audioSampleRate,
+    audioChannels,
+    faceEngine,
+    faceReplaceEnabled,
+    characterImg,
+    faceScale,
+    signal,
+    onProgress,
+  };
 
-  const target = new ArrayBufferTarget();
-  const muxer = new Muxer({
-    target,
-    video: {
-      codec: 'avc',
-      width: outW,
-      height: outH,
-    },
-    audio: enableAudio
-      ? {
-          codec: 'aac',
-          numberOfChannels: audioChannels,
-          sampleRate: audioSampleRate,
-        }
-      : undefined,
-    fastStart: 'in-memory',
-  });
-
-  let encodeError = null;
-  const videoEncoder = new window.VideoEncoder({
-    output: (chunk, meta) => muxer.addVideoChunk(chunk, meta),
-    error: (err) => {
-      encodeError = err;
-    },
-  });
-  videoEncoder.configure(selectedVideoConfig);
-
-  let audioEncoder = null;
-  if (enableAudio) {
-    audioEncoder = new window.AudioEncoder({
-      output: (chunk, meta) => muxer.addAudioChunk(chunk, meta),
-      error: () => {},
-    });
-    audioEncoder.configure({
-      codec: 'mp4a.40.2',
-      sampleRate: audioSampleRate,
-      numberOfChannels: audioChannels,
-      bitrate: 128_000,
-    });
-  }
-
-  const canvas = document.createElement('canvas');
-  canvas.width = outW;
-  canvas.height = outH;
-  const ctx = canvas.getContext('2d');
-
-  let timelineOffsetUs = 0;
-
+  // 1차: GPU 하드웨어 가속 우선 시도 → 실패 시 소프트웨어 H.264 인코더로 자동 재시도
   try {
-    for (let i = 0; i < cuts.length; i++) {
-      throwIfAborted(signal);
-      if (encodeError) throw encodeError;
-
-      const cut = cuts[i];
-      const media = mediaMap.get(cut.fileIndex);
-      const basePct = 5 + (i / cuts.length) * 90;
-      const stepPct = 90 / cuts.length;
-
-      onProgress?.({
-        percent: Math.round(basePct),
-        message: `컷 ${i + 1}/${cuts.length} 인코딩 중 (${cut.fileName})...`,
-      });
-
-      let actualCutDurUs = 0;
-      if (media) {
-        actualCutDurUs = await processVideoCutFast({
-          media,
-          cut,
-          timelineOffsetUs,
-          canvas,
-          ctx,
-          videoEncoder,
-          faceEngine,
-          faceReplaceEnabled,
-          characterImg,
-          faceScale,
-          signal,
-          onFrameProgress: (p) => {
-            onProgress?.({
-              percent: Math.round(basePct + p * stepPct * 0.85),
-              message: `컷 ${i + 1}/${cuts.length} 비디오 인코딩 중...`,
-            });
-          },
-        });
-
-        if (enableAudio && media.audio) {
-          await processAudioCutFast({
-            media,
-            cut,
-            timelineOffsetUs,
-            audioEncoder,
-            targetSampleRate: audioSampleRate,
-            targetChannels: audioChannels,
-            signal,
-          });
-        }
-      } else {
-        actualCutDurUs = await processVideoCutFallback({
-          cut,
-          timelineOffsetUs,
-          canvas,
-          ctx,
-          videoEncoder,
-          faceEngine,
-          faceReplaceEnabled,
-          characterImg,
-          faceScale,
-          signal,
-          onFrameProgress: (p) => {
-            onProgress?.({
-              percent: Math.round(basePct + p * stepPct),
-              message: `컷 ${i + 1}/${cuts.length} 호환 모드 인코딩 중...`,
-            });
-          },
-        });
-      }
-
-      timelineOffsetUs += actualCutDurUs > 0 ? actualCutDurUs : Math.round(cut.duration * 1_000_000);
-    }
-
-    onProgress?.({ percent: 97, message: '최종 MP4 파일 패키징 중...' });
-    await videoEncoder.flush();
-    if (audioEncoder) await audioEncoder.flush();
-    muxer.finalize();
-
-    const blob = new Blob([target.buffer], { type: 'video/mp4' });
-    onProgress?.({ percent: 100, message: `완료! (${(blob.size / (1024 * 1024)).toFixed(1)} MB)` });
-    return blob;
-  } finally {
-    try {
-      videoEncoder.close();
-    } catch {
-      // ignore
-    }
-    try {
-      audioEncoder?.close();
-    } catch {
-      // ignore
-    }
+    return await runExportPass({
+      ...baseParams,
+      hardwareAcceleration: 'prefer-hardware',
+      forceFallbackVideo: false,
+    });
+  } catch (err) {
+    if (err.name === 'AbortError') throw err;
+    console.warn('하드웨어 인코더 실패, 소프트웨어 H.264 인코더로 자동 재시도:', err);
+    onProgress?.({
+      percent: 5,
+      message: '하드웨어 인코더 오류 감지 — 소프트웨어 H.264 안전 모드로 자동 재시도 중...',
+    });
+    return await runExportPass({
+      ...baseParams,
+      hardwareAcceleration: 'prefer-software',
+      forceFallbackVideo: false,
+    });
   }
 }
