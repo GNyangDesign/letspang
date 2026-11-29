@@ -53,7 +53,6 @@ const pauseBtn = document.getElementById('pauseBtn');
 const muteCheck = document.getElementById('muteCheck');
 
 const exportResolutionSelect = document.getElementById('exportResolutionSelect');
-const exportFpsSelect = document.getElementById('exportFpsSelect');
 const exportQualitySelect = document.getElementById('exportQualitySelect');
 const exportMp4Btn = document.getElementById('exportMp4Btn');
 const cancelExportBtn = document.getElementById('cancelExportBtn');
@@ -388,7 +387,6 @@ exportMp4Btn.addEventListener('click', async () => {
       videos: state.videos,
       cuts: state.cuts,
       resolution: exportResolutionSelect.value,
-      fps: Number(exportFpsSelect.value),
       qualityPreset: exportQualitySelect.value,
       faceEngine,
       faceReplaceEnabled: state.faceReplaceEnabled,
