@@ -568,7 +568,7 @@ async function processVideoCutFallback({
 async function selectVideoEncoderConfig(outW, outH, hardwareAcceleration, fps, qualityPreset) {
   const is1080Plus = outH >= 1080;
 
-  // H.265 (HEVC) 우선 시도 옵션
+  // H.265 (HEVC) 우선 시도 옵션 — MP4 패키징용 format: 'hevc' 명시 필수
   if (qualityPreset === 'hevc') {
     const hevcCandidates = ['hvc1.1.6.L120.B0', 'hev1.1.6.L120.B0', 'hvc1.1.6.L93.B0'];
     const hevcBitrate = is1080Plus ? 10_000_000 : 5_500_000;
@@ -580,6 +580,7 @@ async function selectVideoEncoderConfig(outW, outH, hardwareAcceleration, fps, q
         bitrate: hevcBitrate,
         framerate: fps,
         hardwareAcceleration,
+        hevc: { format: 'hevc' },
       };
       try {
         const res = await window.VideoEncoder.isConfigSupported(cfg);
@@ -590,11 +591,11 @@ async function selectVideoEncoderConfig(outW, outH, hardwareAcceleration, fps, q
     }
   }
 
-  // H.264 (AVC): 고화질은 High Profile(avc1.640028) 우선, 표준은 호환성 우선
+  // H.264 (AVC): 고화질은 High Profile 우선, 호환/표준은 Baseline(avc1.420028) 우선 + format: 'avc' 명시
   const avcCandidates =
-    qualityPreset === 'h264-std'
-      ? ['avc1.420028', 'avc1.4d0028', 'avc1.640028', 'avc1.42001f']
-      : ['avc1.640028', 'avc1.4d0028', 'avc1.420028', 'avc1.42001f'];
+    qualityPreset === 'h264-high'
+      ? ['avc1.640028', 'avc1.4d0028', 'avc1.420028', 'avc1.42001f']
+      : ['avc1.420028', 'avc1.4d0028', 'avc1.640028', 'avc1.42001f'];
 
   const avcBitrate =
     qualityPreset === 'h264-std'
@@ -613,6 +614,7 @@ async function selectVideoEncoderConfig(outW, outH, hardwareAcceleration, fps, q
       bitrate: avcBitrate,
       framerate: fps,
       hardwareAcceleration,
+      avc: { format: 'avc' },
     };
     try {
       const res = await window.VideoEncoder.isConfigSupported(cfg);
@@ -677,11 +679,19 @@ async function runExportPass({
 
   let encodeError = null;
   let muxedVideoChunks = 0;
+  let receivedVideoDecoderConfig = false;
 
   const videoEncoder = new window.VideoEncoder({
     output: (chunk, meta) => {
-      muxedVideoChunks++;
-      muxer.addVideoChunk(chunk, meta);
+      try {
+        if (meta?.decoderConfig) {
+          receivedVideoDecoderConfig = true;
+        }
+        muxedVideoChunks++;
+        muxer.addVideoChunk(chunk, meta);
+      } catch (err) {
+        encodeError = err;
+      }
     },
     error: (err) => {
       encodeError = err;
@@ -743,8 +753,6 @@ async function runExportPass({
             characterImg,
             faceScale,
             faceHoldMs,
-          fps,
-          frameDurationUs,
             fps,
             frameDurationUs,
             signal,
@@ -802,16 +810,24 @@ async function runExportPass({
       totalEncodedFrames += cutResult.encodedCount;
       timelineOffsetUs +=
         cutResult.durationUs > 0 ? cutResult.durationUs : Math.round(cut.duration * 1_000_000);
+
+      // 조기 검증: 1번째 컷 완료 시점에서 인코더가 decoderConfig를 뱉지 못하면 97%까지 기다리지 않고 즉시 폴백 유도
+      if (i === 0 && muxedVideoChunks > 0 && !receivedVideoDecoderConfig) {
+        throw new Error(`인코더(${selected.config.codec})가 MP4 메타데이터(decoderConfig)를 출력하지 않았습니다.`);
+      }
     }
 
     onProgress?.({ percent: 97, message: '최종 MP4 파일 패키징 중...' });
     await videoEncoder.flush();
     if (audioEncoder) await audioEncoder.flush();
 
-    // flush 직후 비동기 인코더 오류 및 0청크 여부 검증 (colorSpace null 크래시 원천 차단)
+    // flush 직후 비동기 인코더 오류 및 decoderConfig 수신 여부 검증 (colorSpace null 크래시 원천 차단)
     if (encodeError) throw encodeError;
     if (totalEncodedFrames === 0 || muxedVideoChunks === 0) {
       throw new Error('인코딩된 비디오 프레임이 0개입니다.');
+    }
+    if (!receivedVideoDecoderConfig) {
+      throw new Error(`인코더(${selected.config.codec})가 MP4 메타데이터(decoderConfig)를 출력하지 않았습니다.`);
     }
 
     muxer.finalize();
@@ -928,7 +944,7 @@ export async function exportCutsToMp4({
     onProgress,
   };
 
-  // 1차: GPU 하드웨어 가속 우선 시도 → 실패 시 소프트웨어 H.264 인코더로 자동 재시도
+  // 1차: 선택한 코덱·GPU 하드웨어 가속 우선 시도 → 실패 시 호환 H.264 소프트웨어 인코더로 자동 재시도
   try {
     return await runExportPass({
       ...baseParams,
@@ -937,14 +953,14 @@ export async function exportCutsToMp4({
     });
   } catch (err) {
     if (err.name === 'AbortError') throw err;
-    console.warn('하드웨어 인코더 실패, 소프트웨어 H.264 인코더로 자동 재시도:', err);
+    console.warn('1차 인코딩 실패, 호환 H.264 소프트웨어 인코더로 자동 재시도:', err);
     onProgress?.({
       percent: 5,
-      message: '하드웨어 인코더 오류 감지 — 소프트웨어 H.264 안전 모드로 자동 재시도 중...',
+      message: '코덱 호환성 문제 감지 — H.264 안전 모드로 자동 재시도 중...',
     });
     return await runExportPass({
       ...baseParams,
-      qualityPreset: qualityPreset === 'hevc' ? 'h264-high' : qualityPreset,
+      qualityPreset: 'h264-compat',
       hardwareAcceleration: 'prefer-software',
       forceFallbackVideo: false,
     });
