@@ -1,5 +1,5 @@
 /**
- * 울트라 러프 컷 - MediaPipe Face Landmarker + 원근감 비례 캐릭터 얼굴 합성 엔진
+ * 울트라 러프 컷 - MediaPipe Face Landmarker + 시간축 스무딩(깜빡임 완화) 합성 엔진
  * 25MB 정적 호스팅 제한 우회를 위해 WASM 및 AI 모델을 외부 CDN에서 로드
  */
 import { FaceLandmarker, FilesetResolver } from '@mediapipe/tasks-vision';
@@ -17,6 +17,7 @@ export class FaceReplaceEngine {
     this.lastVideoTime = -1;
     this.lastDetectTimestampMs = 0;
     this.lastResult = null;
+    this.trackedFaces = []; // 시간축 스무딩 + 유지(Hold-over)용 트랙 상태
   }
 
   async init(onStatus) {
@@ -49,6 +50,15 @@ export class FaceReplaceEngine {
   }
 
   /**
+   * 컷 전환/시크 시 호출해 이전 컷의 얼굴 잔상이 남지 않도록 추적 상태 초기화
+   */
+  resetTracking() {
+    this.trackedFaces = [];
+    this.lastResult = null;
+    this.lastVideoTime = -1;
+  }
+
+  /**
    * MediaPipe VIDEO 모드는 호출마다 엄격히 증가하는 타임스탬프(ms)가 필요함
    */
   _nextMonotonicTimestamp(hintMs) {
@@ -58,13 +68,9 @@ export class FaceReplaceEngine {
     return ts;
   }
 
-  /**
-   * 검출 결과(result)를 현재 캔버스 위에 원근감(크기 + 3D 회전)에 맞춰 합성
-   */
-  _drawOverlays(ctx, result, characterImg, scaleMultiplier) {
-    if (!result || !result.faceLandmarks || result.faceLandmarks.length === 0) return;
-    const w = ctx.canvas.width;
-    const h = ctx.canvas.height;
+  _extractDetections(result, w, h, scaleMultiplier) {
+    if (!result || !result.faceLandmarks || result.faceLandmarks.length === 0) return [];
+    const list = [];
 
     for (let i = 0; i < result.faceLandmarks.length; i++) {
       const landmarks = result.faceLandmarks[i];
@@ -106,11 +112,98 @@ export class FaceReplaceEngine {
       const drawW = faceW * scaleMultiplier * yawScale;
       const drawH = faceH * scaleMultiplier * pitchScale;
 
+      list.push({ cx, cy, drawW, drawH, roll, yaw, pitch });
+    }
+    return list;
+  }
+
+  /**
+   * 시간축 스무딩(EMA) + 인식 끊김 시 holdMs 동안 유지(Hold-over)
+   */
+  _updateTrackedFaces(detections, nowMs, holdMs) {
+    if (holdMs <= 0) {
+      this.trackedFaces = detections.map((d) => ({
+        ...d,
+        vx: 0,
+        vy: 0,
+        lastSeenMs: nowMs,
+        lastUpdateMs: nowMs,
+      }));
+      return this.trackedFaces;
+    }
+
+    const matchedTracks = new Set();
+    const alpha = 0.65; // 1.0에 가까울수록 즉각 반응, 낮을수록 부드러움
+
+    for (const det of detections) {
+      let bestIdx = -1;
+      let bestDist = Infinity;
+
+      for (let t = 0; t < this.trackedFaces.length; t++) {
+        if (matchedTracks.has(t)) continue;
+        const tr = this.trackedFaces[t];
+        const dist = Math.hypot(tr.cx - det.cx, tr.cy - det.cy);
+        const maxGate = Math.max(tr.drawW, det.drawW, 80) * 1.1;
+        if (dist < maxGate && dist < bestDist) {
+          bestDist = dist;
+          bestIdx = t;
+        }
+      }
+
+      if (bestIdx >= 0) {
+        matchedTracks.add(bestIdx);
+        const tr = this.trackedFaces[bestIdx];
+        const dt = Math.max(16, nowMs - tr.lastUpdateMs);
+        tr.vx = ((det.cx - tr.cx) / dt) * 0.5 + tr.vx * 0.5;
+        tr.vy = ((det.cy - tr.cy) / dt) * 0.5 + tr.vy * 0.5;
+        tr.cx = tr.cx * (1 - alpha) + det.cx * alpha;
+        tr.cy = tr.cy * (1 - alpha) + det.cy * alpha;
+        tr.drawW = tr.drawW * (1 - alpha) + det.drawW * alpha;
+        tr.drawH = tr.drawH * (1 - alpha) + det.drawH * alpha;
+        tr.roll = tr.roll * (1 - alpha) + det.roll * alpha;
+        tr.yaw = tr.yaw * (1 - alpha) + det.yaw * alpha;
+        tr.pitch = tr.pitch * (1 - alpha) + det.pitch * alpha;
+        tr.lastSeenMs = nowMs;
+        tr.lastUpdateMs = nowMs;
+      } else {
+        // 신규 얼굴은 초상권 보호를 위해 즉시 추가
+        this.trackedFaces.push({
+          ...det,
+          vx: 0,
+          vy: 0,
+          lastSeenMs: nowMs,
+          lastUpdateMs: nowMs,
+        });
+        matchedTracks.add(this.trackedFaces.length - 1);
+      }
+    }
+
+    // 놓친 트랙은 holdMs 이내면 속도 기반으로 살짝 따라가며 유지, 초과하면 제거
+    const nextTracks = [];
+    for (let t = 0; t < this.trackedFaces.length; t++) {
+      const tr = this.trackedFaces[t];
+      const elapsed = nowMs - tr.lastSeenMs;
+      if (elapsed <= holdMs) {
+        if (!matchedTracks.has(t)) {
+          const dt = Math.min(40, nowMs - tr.lastUpdateMs);
+          tr.cx += tr.vx * dt * 0.6;
+          tr.cy += tr.vy * dt * 0.6;
+          tr.lastUpdateMs = nowMs;
+        }
+        nextTracks.push(tr);
+      }
+    }
+    this.trackedFaces = nextTracks;
+    return this.trackedFaces;
+  }
+
+  _drawFaces(ctx, faces, characterImg) {
+    for (const f of faces) {
       ctx.save();
-      ctx.translate(cx, cy);
-      ctx.rotate(roll);
-      ctx.transform(1, pitch * 0.12, -yaw * 0.15, 1, 0, 0);
-      ctx.drawImage(characterImg, -drawW / 2, -drawH / 2, drawW, drawH);
+      ctx.translate(f.cx, f.cy);
+      ctx.rotate(f.roll);
+      ctx.transform(1, f.pitch * 0.12, -f.yaw * 0.15, 1, 0, 0);
+      ctx.drawImage(characterImg, -f.drawW / 2, -f.drawH / 2, f.drawW, f.drawH);
       ctx.restore();
     }
   }
@@ -118,7 +211,7 @@ export class FaceReplaceEngine {
   /**
    * 실시간 프리뷰용: <video> 프레임을 캔버스에 그리고 캐릭터 얼굴 합성
    */
-  renderFrame(ctx, video, characterImg, scaleMultiplier = 1.35) {
+  renderFrame(ctx, video, characterImg, scaleMultiplier = 1.35, holdMs = 250) {
     const w = ctx.canvas.width;
     const h = ctx.canvas.height;
 
@@ -131,19 +224,28 @@ export class FaceReplaceEngine {
       this.lastVideoTime = video.currentTime;
       const ts = this._nextMonotonicTimestamp(performance.now());
       this.lastResult = this.landmarker.detectForVideo(video, ts);
+      const detections = this._extractDetections(this.lastResult, w, h, scaleMultiplier);
+      this._updateTrackedFaces(detections, ts, holdMs);
     }
 
-    this._drawOverlays(ctx, this.lastResult, characterImg, scaleMultiplier);
+    this._drawFaces(ctx, this.trackedFaces, characterImg);
   }
 
   /**
    * MP4 내보내기용: 이미 프레임이 그려진 캔버스에서 얼굴을 검출하고 캐릭터 PNG를 합성
    */
-  overlayFacesOnCanvas(ctx, characterImg, scaleMultiplier = 1.35) {
+  overlayFacesOnCanvas(ctx, characterImg, scaleMultiplier = 1.35, holdMs = 250) {
     if (!this.ready || !this.landmarker || !characterImg) return;
     const ts = this._nextMonotonicTimestamp(this.lastDetectTimestampMs + 33);
     const result = this.landmarker.detectForVideo(ctx.canvas, ts);
-    this._drawOverlays(ctx, result, characterImg, scaleMultiplier);
+    const detections = this._extractDetections(
+      result,
+      ctx.canvas.width,
+      ctx.canvas.height,
+      scaleMultiplier
+    );
+    const faces = this._updateTrackedFaces(detections, ts, holdMs);
+    this._drawFaces(ctx, faces, characterImg);
   }
 }
 

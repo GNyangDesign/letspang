@@ -166,6 +166,7 @@ async function processVideoCutFast({
   faceReplaceEnabled,
   characterImg,
   faceScale,
+  faceHoldMs,
   signal,
   onFrameProgress,
 }) {
@@ -244,7 +245,7 @@ async function processVideoCutFast({
         );
 
         if (faceReplaceEnabled && faceEngine?.ready) {
-          faceEngine.overlayFacesOnCanvas(ctx, characterImg, faceScale);
+          faceEngine.overlayFacesOnCanvas(ctx, characterImg, faceScale, faceHoldMs);
         }
 
         while (videoEncoder.encodeQueueSize > 12) {
@@ -490,6 +491,7 @@ async function processVideoCutFallback({
   faceReplaceEnabled,
   characterImg,
   faceScale,
+  faceHoldMs,
   signal,
   onFrameProgress,
 }) {
@@ -532,7 +534,7 @@ async function processVideoCutFallback({
       );
 
       if (faceReplaceEnabled && faceEngine?.ready) {
-        faceEngine.overlayFacesOnCanvas(ctx, characterImg, faceScale);
+        faceEngine.overlayFacesOnCanvas(ctx, characterImg, faceScale, faceHoldMs);
       }
 
       while (videoEncoder.encodeQueueSize > 12) {
@@ -596,6 +598,7 @@ async function runExportPass({
   faceReplaceEnabled,
   characterImg,
   faceScale,
+  faceHoldMs,
   signal,
   onProgress,
 }) {
@@ -664,6 +667,7 @@ async function runExportPass({
       if (encodeError) throw encodeError;
 
       const cut = cuts[i];
+      faceEngine?.resetTracking?.();
       const media = mediaMap.get(cut.fileIndex);
       const basePct = 5 + (i / cuts.length) * 90;
       const stepPct = 90 / cuts.length;
@@ -688,6 +692,7 @@ async function runExportPass({
             faceReplaceEnabled,
             characterImg,
             faceScale,
+            faceHoldMs,
             signal,
             onFrameProgress: (p) => {
               onProgress?.({
@@ -715,6 +720,7 @@ async function runExportPass({
           faceReplaceEnabled,
           characterImg,
           faceScale,
+          faceHoldMs,
           signal,
           onFrameProgress: (p) => {
             onProgress?.({
@@ -781,6 +787,7 @@ export async function exportCutsToMp4({
   faceReplaceEnabled,
   characterImg,
   faceScale,
+  faceHoldMs,
   signal,
   onProgress,
 }) {
@@ -856,6 +863,7 @@ export async function exportCutsToMp4({
     faceReplaceEnabled,
     characterImg,
     faceScale,
+    faceHoldMs,
     signal,
     onProgress,
   };

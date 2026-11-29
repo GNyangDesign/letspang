@@ -11,6 +11,7 @@ const state = {
   playAllMode: false,
   faceReplaceEnabled: true,
   faceScale: 1.35,
+  faceHoldMs: 250,
   characterImg: createDefaultCharacterImage(),
 };
 
@@ -36,6 +37,7 @@ const characterInput = document.getElementById('characterInput');
 const faceReplaceCheck = document.getElementById('faceReplaceCheck');
 const faceScaleRange = document.getElementById('faceScaleRange');
 const faceScaleVal = document.getElementById('faceScaleVal');
+const faceHoldSelect = document.getElementById('faceHoldSelect');
 const faceEngineStatus = document.getElementById('faceEngineStatus');
 
 const sourceVideo = document.getElementById('sourceVideo');
@@ -186,6 +188,10 @@ faceScaleRange.addEventListener('input', (e) => {
   faceScaleVal.textContent = state.faceScale.toFixed(2);
 });
 
+faceHoldSelect.addEventListener('change', (e) => {
+  state.faceHoldMs = Number(e.target.value);
+});
+
 muteCheck.addEventListener('change', (e) => {
   sourceVideo.muted = e.target.checked;
 });
@@ -271,6 +277,7 @@ function selectCut(index, autoPlay = false) {
   const cut = state.cuts[index];
   if (!cut) return;
 
+  faceEngine.resetTracking();
   state.activeCutIndex = index;
   updateActiveCutUI();
   currentCutLabel.textContent = `컷 #${cut.id} / ${state.cuts.length} · ${cut.fileName}`;
@@ -343,6 +350,7 @@ exportMp4Btn.addEventListener('click', async () => {
       faceReplaceEnabled: state.faceReplaceEnabled,
       characterImg: state.characterImg,
       faceScale: state.faceScale,
+      faceHoldMs: state.faceHoldMs,
       signal: exportAbortController.signal,
       onProgress: ({ percent, message }) => {
         exportProgressFill.style.width = `${percent}%`;
@@ -392,7 +400,13 @@ function renderLoop() {
   const cut = state.cuts[state.activeCutIndex];
   if (cut && sourceVideo.readyState >= 2) {
     if (state.faceReplaceEnabled) {
-      faceEngine.renderFrame(ctx, sourceVideo, state.characterImg, state.faceScale);
+      faceEngine.renderFrame(
+        ctx,
+        sourceVideo,
+        state.characterImg,
+        state.faceScale,
+        state.faceHoldMs
+      );
     } else {
       ctx.drawImage(sourceVideo, 0, 0, previewCanvas.width, previewCanvas.height);
     }

@@ -7,6 +7,7 @@ export const RHYTHM_PRESETS = {
   fast: { label: '빠른 호흡 (3~6초)', min: 3, max: 6, avg: 4.5 },
   natural: { label: '자연스러운 호흡 (4~9초)', min: 4, max: 9, avg: 6.2 },
   relaxed: { label: '여유로운 호흡 (6~12초)', min: 6, max: 12, avg: 8.5 },
+  bourne: { label: '제이슨 본 스타일 (변칙 랜덤)', min: 1.8, max: 10.5, avg: 4.6, isBourne: true },
 };
 
 /**
@@ -455,6 +456,45 @@ function findQuietestPointFromBuffer(audioBuffer, centerSec, searchRadiusSec = 1
 // 인위적 균등함을 깨기 위한 유기적 편집 리듬 패턴 (짧-짧-길-중-짧-길...)
 const RHYTHM_WAVE = [0.35, 0.25, 0.85, 0.5, 0.2, 0.9, 0.45, 0.7, 0.3, 0.8];
 
+/**
+ * 제이슨 본 스타일 변칙 랜덤 리듬 생성:
+ * 단타 연타(2~4회) <-> 숨 고르기 롱 컷(1~2회) <-> 중타(1~2회) 상태를 확률적으로 전이
+ */
+function generateBourneWaves(numCuts) {
+  const waves = [];
+  let mode = Math.random() < 0.65 ? 'burst' : 'mid';
+  let remaining = mode === 'burst' ? 2 + Math.floor(Math.random() * 3) : 1;
+
+  for (let i = 0; i < numCuts; i++) {
+    if (remaining <= 0) {
+      const r = Math.random();
+      if (mode === 'burst') {
+        mode = r < 0.6 ? 'long' : 'mid';
+        remaining = mode === 'long' ? (Math.random() < 0.75 ? 1 : 2) : 1 + Math.floor(Math.random() * 2);
+      } else if (mode === 'long') {
+        mode = r < 0.75 ? 'burst' : 'mid';
+        remaining = mode === 'burst' ? 2 + Math.floor(Math.random() * 3) : 1;
+      } else {
+        mode = r < 0.65 ? 'burst' : 'long';
+        remaining = mode === 'burst' ? 2 + Math.floor(Math.random() * 3) : 1;
+      }
+    }
+
+    let val;
+    if (mode === 'burst') {
+      val = Math.random() * 0.18; // 단타 (1.8~3.3초대)
+    } else if (mode === 'long') {
+      val = 0.68 + Math.random() * 0.32; // 롱 컷 (7.7~10.5초대)
+    } else {
+      val = 0.3 + Math.random() * 0.25; // 중타 (4.4~6.6초대)
+    }
+    waves.push(val);
+    remaining--;
+  }
+
+  return waves;
+}
+
 function getMotionLevel(score) {
   if (score >= 0.65) return { code: 'dynamic', label: '역동' };
   if (score <= 0.32) return { code: 'static', label: '정적' };
@@ -522,17 +562,24 @@ export async function generateAutoCuts(videoItems, options) {
     motionScores = await measureMotionScores(candidates, onProgress);
   }
 
-  // 3) 가변 길이 계산 (움직임 65% + 리듬 파형 35%) 후 목표 총 길이로 정규화
+  // 3) 가변 길이 계산 후 목표 총 길이로 정규화
+  const bourneWaves = preset.isBourne ? generateBourneWaves(numCuts) : null;
   const rawLengths = candidates.map((_, i) => {
-    const wave = RHYTHM_WAVE[i % RHYTHM_WAVE.length];
-    const weight = enableMotionWeight ? motionScores[i] * 0.65 + wave * 0.35 : wave;
+    const wave = bourneWaves ? bourneWaves[i] : RHYTHM_WAVE[i % RHYTHM_WAVE.length];
+    // 제이슨 본 스타일은 변칙 리듬 비중(65%)을 높이고, 일반 프리셋은 움직임 비중(65%)을 높임
+    const weight = enableMotionWeight
+      ? preset.isBourne
+        ? wave * 0.65 + motionScores[i] * 0.35
+        : motionScores[i] * 0.65 + wave * 0.35
+      : wave;
     return preset.min + weight * (preset.max - preset.min);
   });
 
   const rawSum = rawLengths.reduce((a, b) => a + b, 0);
   const scale = targetTotalSec / rawSum;
+  const minFloor = Math.max(1.8, preset.min * 0.8);
   const targetLengths = rawLengths.map((len) =>
-    Math.max(preset.min * 0.8, Math.min(preset.max * 1.15, len * scale))
+    Math.max(minFloor, Math.min(preset.max * 1.15, len * scale))
   );
 
   // 4) 대용량 MP4 부분 오디오 스캐너 (또는 중소형 폴백 버퍼) 준비

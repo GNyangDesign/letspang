@@ -50,6 +50,7 @@
                 <option value="fast">빠른 호흡 (3~6초)</option>
                 <option value="natural" selected>자연스러운 호흡 (4~9초)</option>
                 <option value="relaxed">여유로운 호흡 (6~12초)</option>
+                <option value="bourne">제이슨 본 스타일 (변칙 랜덤)</option>
               </select>
             </div>
             <div class="option-row checkbox-row">
@@ -90,6 +91,15 @@
                 <div class="option-row">
                   <label for="faceScaleRange">크기 배율 (<span id="faceScaleVal">1.35</span>x)</label>
                   <input id="faceScaleRange" type="range" min="0.8" max="2.2" step="0.05" value="1.35" />
+                </div>
+                <div class="option-row">
+                  <label for="faceHoldSelect">깜빡임 완화 유지</label>
+                  <select id="faceHoldSelect">
+                    <option value="0">끔 (0초)</option>
+                    <option value="150">약하게 (0.15초)</option>
+                    <option value="250" selected>보통 (0.25초)</option>
+                    <option value="400">길게 (0.40초)</option>
+                  </select>
                 </div>
               </div>
             </div>
