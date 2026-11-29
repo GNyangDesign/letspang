@@ -74,22 +74,38 @@ faceEngine.init((msg) => {
   faceEngineStatus.textContent = msg;
 });
 
+const VIDEO_EXT_RE = /\.(mp4|mov|m4v|webm|mkv|avi)$/i;
+
+function isVideoFile(file) {
+  if (!file) return false;
+  return (file.type && file.type.startsWith('video/')) || VIDEO_EXT_RE.test(file.name || '');
+}
+
 // 파일 추가 처리
 async function handleFiles(fileList) {
-  const files = Array.from(fileList).filter((f) => f.type.startsWith('video/'));
-  if (files.length === 0) return;
+  if (!fileList || fileList.length === 0) return;
+  const files = Array.from(fileList).filter(isVideoFile);
+  if (files.length === 0) {
+    analyzeStatus.textContent = '지원되는 영상 파일(MP4, MOV, WebM 등)만 불러올 수 있습니다.';
+    return;
+  }
 
   analyzeStatus.textContent = '영상 메타데이터 읽는 중...';
+  let loadedCount = 0;
   for (const file of files) {
     try {
       const meta = await loadVideoMetadata(file);
       state.videos.push(meta);
+      loadedCount++;
     } catch (err) {
       console.error(err);
     }
   }
   renderFileList();
-  analyzeStatus.textContent = '자동 컷 계산 준비 완료';
+  analyzeStatus.textContent =
+    loadedCount > 0
+      ? '자동 컷 계산 준비 완료'
+      : '영상 메타데이터를 읽지 못했습니다. 코덱(H.264/MP4)을 확인해 주세요.';
 }
 
 function renderFileList() {
@@ -148,15 +164,39 @@ videoInput.addEventListener('change', (e) => {
   videoInput.value = '';
 });
 
-dropZone.addEventListener('dragover', (e) => {
+// 브라우저 기본 드롭(새 탭 열기) 전역 차단
+window.addEventListener('dragover', (e) => {
   e.preventDefault();
+});
+window.addEventListener('drop', (e) => {
+  e.preventDefault();
+});
+
+dropZone.addEventListener('dragenter', (e) => {
+  e.preventDefault();
+  e.stopPropagation();
+  if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
   dropZone.classList.add('dragover');
 });
-dropZone.addEventListener('dragleave', () => dropZone.classList.remove('dragover'));
+dropZone.addEventListener('dragover', (e) => {
+  e.preventDefault();
+  e.stopPropagation();
+  if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+  dropZone.classList.add('dragover');
+});
+dropZone.addEventListener('dragleave', (e) => {
+  e.preventDefault();
+  e.stopPropagation();
+  dropZone.classList.remove('dragover');
+});
 dropZone.addEventListener('drop', (e) => {
   e.preventDefault();
+  e.stopPropagation();
   dropZone.classList.remove('dragover');
-  handleFiles(e.dataTransfer.files);
+  const files = e.dataTransfer?.files;
+  if (files && files.length > 0) {
+    handleFiles(files);
+  }
 });
 
 // 목표 길이 버튼
