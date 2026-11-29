@@ -254,7 +254,7 @@ async function processVideoCutFast({
           await sleep(10);
         }
 
-        const outTs = timelineOffsetUs + relUs;
+        const outTs = timelineOffsetUs + encodedCount * frameDurationUs;
         const outFrame = new window.VideoFrame(canvas, {
           timestamp: outTs,
           duration: frameDurationUs,
@@ -334,7 +334,7 @@ async function processVideoCutFast({
   }
 
   return {
-    durationUs: encodedCount > 0 ? Math.max(frameDurationUs, lastEncodedRelUs + frameDurationUs) : 0,
+    durationUs: encodedCount * frameDurationUs,
     encodedCount,
   };
 }
@@ -675,6 +675,7 @@ async function runExportPass({
         }
       : undefined,
     fastStart: 'in-memory',
+    firstTimestampBehavior: 'offset',
   });
 
   let encodeError = null;
