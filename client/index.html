@@ -45,18 +45,23 @@
               <button type="button" class="target-btn" data-minutes="9">9분</button>
             </div>
             <div class="option-row">
-              <label for="clipLengthSelect">클립당 기본 길이</label>
-              <select id="clipLengthSelect">
-                <option value="4">4초</option>
-                <option value="6" selected>6초</option>
-                <option value="8">8초</option>
-                <option value="10">10초</option>
+              <label for="rhythmPresetSelect">편집 호흡 (가변 길이)</label>
+              <select id="rhythmPresetSelect">
+                <option value="fast">빠른 호흡 (3~6초)</option>
+                <option value="natural" selected>자연스러운 호흡 (4~9초)</option>
+                <option value="relaxed">여유로운 호흡 (6~12초)</option>
               </select>
             </div>
             <div class="option-row checkbox-row">
               <label>
+                <input type="checkbox" id="motionWeightCheck" checked />
+                장면 움직임 기반 길이 자동 조절 (정적 짧게 · 액션 길게)
+              </label>
+            </div>
+            <div class="option-row checkbox-row">
+              <label>
                 <input type="checkbox" id="silenceSnapCheck" checked />
-                오디오 파형 스캔으로 말 끊김 회피 (조용한 지점 스냅)
+                오디오 파형 스캔으로 말 끊김 회피 (대용량 MP4 부분 스냅)
               </label>
             </div>
             <button type="button" id="analyzeBtn" class="primary-btn" disabled>

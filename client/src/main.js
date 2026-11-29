@@ -24,7 +24,8 @@ const totalDurationEl = document.getElementById('totalDuration');
 const fileListEl = document.getElementById('fileList');
 
 const targetButtons = document.getElementById('targetButtons');
-const clipLengthSelect = document.getElementById('clipLengthSelect');
+const rhythmPresetSelect = document.getElementById('rhythmPresetSelect');
+const motionWeightCheck = document.getElementById('motionWeightCheck');
 const silenceSnapCheck = document.getElementById('silenceSnapCheck');
 const analyzeBtn = document.getElementById('analyzeBtn');
 const analyzeStatus = document.getElementById('analyzeStatus');
@@ -186,7 +187,8 @@ analyzeBtn.addEventListener('click', async () => {
   try {
     state.cuts = await generateAutoCuts(state.videos, {
       targetMinutes: state.targetMinutes,
-      clipLengthSec: Number(clipLengthSelect.value),
+      rhythmPreset: rhythmPresetSelect.value,
+      enableMotionWeight: motionWeightCheck.checked,
       enableSilenceSnap: silenceSnapCheck.checked,
       onProgress: (msg) => {
         analyzeStatus.textContent = msg;
@@ -231,7 +233,10 @@ function renderCuts() {
     card.innerHTML = `
       <div class="cut-item-top">
         <span>컷 #${cut.id} (${cut.duration.toFixed(1)}s)</span>
-        ${cut.snapped ? '<span class="cut-snap-badge">무음 스냅</span>' : ''}
+        <div class="cut-badges">
+          <span class="motion-badge motion-${cut.motionCode}">${cut.motionLabel}</span>
+          ${cut.snapped ? '<span class="cut-snap-badge">무음 스냅</span>' : ''}
+        </div>
       </div>
       <div>${formatTime(cut.start)} ~ ${formatTime(cut.end)}</div>
       <div class="cut-item-file" title="${cut.fileName}">${cut.fileName}</div>

@@ -473,9 +473,37 @@ body {
   font-weight: 600;
 }
 
+.cut-badges {
+  display: flex;
+  gap: 4px;
+  align-items: center;
+}
+
 .cut-snap-badge {
   font-size: 0.68rem;
   color: var(--success);
+}
+
+.motion-badge {
+  font-size: 0.66rem;
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-weight: 600;
+}
+
+.motion-dynamic {
+  background: rgba(245, 158, 11, 0.16);
+  color: var(--warning);
+}
+
+.motion-normal {
+  background: rgba(59, 130, 246, 0.16);
+  color: #93c5fd;
+}
+
+.motion-static {
+  background: rgba(152, 162, 179, 0.16);
+  color: var(--muted);
 }
 
 .cut-item-file {
