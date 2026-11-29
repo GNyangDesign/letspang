@@ -120,7 +120,24 @@
                 <input type="checkbox" id="muteCheck" />
                 음소거
               </label>
-              <span class="export-hint">※ 1차 프로토타입: 프리뷰 검증용 (MP4 내보내기 다음 단계)</span>
+              <div class="export-group">
+                <select id="exportResolutionSelect" class="resolution-select" title="출력 해상도">
+                  <option value="1080p" selected>1080p</option>
+                  <option value="720p">720p (초고속)</option>
+                  <option value="original">원본 해상도</option>
+                </select>
+                <button type="button" id="exportMp4Btn" class="export-btn" disabled>⬇ MP4 내보내기</button>
+                <button type="button" id="cancelExportBtn" class="cancel-btn hidden">✕ 취소</button>
+              </div>
+            </div>
+            <div id="exportProgressWrap" class="export-progress-wrap hidden">
+              <div class="export-progress-bar">
+                <div id="exportProgressFill" class="export-progress-fill"></div>
+              </div>
+              <div class="export-progress-text">
+                <span id="exportProgressMsg">준비 중...</span>
+                <strong id="exportProgressPct">0%</strong>
+              </div>
             </div>
           </div>
 

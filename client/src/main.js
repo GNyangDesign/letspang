@@ -1,5 +1,6 @@
 import { loadVideoMetadata, generateAutoCuts, formatTime } from './cutEngine.js';
 import { FaceReplaceEngine, createDefaultCharacterImage } from './faceEngine.js';
+import { exportCutsToMp4 } from './exportEngine.js';
 
 // 앱 상태
 const state = {
@@ -48,6 +49,16 @@ const playCutBtn = document.getElementById('playCutBtn');
 const playAllBtn = document.getElementById('playAllBtn');
 const pauseBtn = document.getElementById('pauseBtn');
 const muteCheck = document.getElementById('muteCheck');
+
+const exportResolutionSelect = document.getElementById('exportResolutionSelect');
+const exportMp4Btn = document.getElementById('exportMp4Btn');
+const cancelExportBtn = document.getElementById('cancelExportBtn');
+const exportProgressWrap = document.getElementById('exportProgressWrap');
+const exportProgressFill = document.getElementById('exportProgressFill');
+const exportProgressMsg = document.getElementById('exportProgressMsg');
+const exportProgressPct = document.getElementById('exportProgressPct');
+
+let exportAbortController = null;
 
 const cutSummary = document.getElementById('cutSummary');
 const timelineBar = document.getElementById('timelineBar');
@@ -201,6 +212,7 @@ analyzeBtn.addEventListener('click', async () => {
       playCutBtn.disabled = false;
       playAllBtn.disabled = false;
       pauseBtn.disabled = false;
+      exportMp4Btn.disabled = false;
       emptyOverlay.classList.add('hidden');
     }
     analyzeStatus.textContent = `완료: ${state.cuts.length}개 컷 생성됨`;
@@ -303,6 +315,76 @@ playAllBtn.addEventListener('click', () => {
 pauseBtn.addEventListener('click', () => {
   state.playAllMode = false;
   sourceVideo.pause();
+});
+
+// MP4 내보내기
+exportMp4Btn.addEventListener('click', async () => {
+  if (state.cuts.length === 0 || exportAbortController) return;
+
+  // 프리뷰 재생 중지
+  state.playAllMode = false;
+  sourceVideo.pause();
+
+  exportAbortController = new AbortController();
+  exportMp4Btn.disabled = true;
+  analyzeBtn.disabled = true;
+  cancelExportBtn.classList.remove('hidden');
+  exportProgressWrap.classList.remove('hidden');
+  exportProgressFill.style.width = '0%';
+  exportProgressPct.textContent = '0%';
+  exportProgressMsg.textContent = '내보내기 준비 중...';
+
+  try {
+    const blob = await exportCutsToMp4({
+      videos: state.videos,
+      cuts: state.cuts,
+      resolution: exportResolutionSelect.value,
+      faceEngine,
+      faceReplaceEnabled: state.faceReplaceEnabled,
+      characterImg: state.characterImg,
+      faceScale: state.faceScale,
+      signal: exportAbortController.signal,
+      onProgress: ({ percent, message }) => {
+        exportProgressFill.style.width = `${percent}%`;
+        exportProgressPct.textContent = `${percent}%`;
+        exportProgressMsg.textContent = message;
+      },
+    });
+
+    // 자동 다운로드 트리거
+    const now = new Date();
+    const stamp = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}${String(
+      now.getDate()
+    ).padStart(2, '0')}_${String(now.getHours()).padStart(2, '0')}${String(
+      now.getMinutes()
+    ).padStart(2, '0')}`;
+    const downloadUrl = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = downloadUrl;
+    a.download = `ultra-rough-cut_${stamp}.mp4`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(downloadUrl), 60_000);
+  } catch (err) {
+    if (err.name === 'AbortError') {
+      exportProgressMsg.textContent = '내보내기가 취소되었습니다.';
+    } else {
+      console.error(err);
+      exportProgressMsg.textContent = `내보내기 오류: ${err.message}`;
+    }
+  } finally {
+    exportAbortController = null;
+    exportMp4Btn.disabled = false;
+    analyzeBtn.disabled = state.videos.length === 0;
+    cancelExportBtn.classList.add('hidden');
+  }
+});
+
+cancelExportBtn.addEventListener('click', () => {
+  if (exportAbortController) {
+    exportAbortController.abort();
+  }
 });
 
 // 실시간 렌더링 루프 (원근감 얼굴 합성 + 컷 종료 지점 자동 정지/다음 컷 이동)

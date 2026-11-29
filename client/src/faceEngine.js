@@ -15,6 +15,7 @@ export class FaceReplaceEngine {
     this.ready = false;
     this.loading = false;
     this.lastVideoTime = -1;
+    this.lastDetectTimestampMs = 0;
     this.lastResult = null;
   }
 
@@ -45,35 +46,27 @@ export class FaceReplaceEngine {
   }
 
   /**
-   * 현재 비디오 프레임에서 얼굴을 검출하고 캐릭터 PNG를 원근감(크기 + 3D 회전)에 맞춰 합성
-   * @param {CanvasRenderingContext2D} ctx
-   * @param {HTMLVideoElement} video
-   * @param {HTMLImageElement | HTMLCanvasElement} characterImg
-   * @param {number} scaleMultiplier
+   * MediaPipe VIDEO 모드는 호출마다 엄격히 증가하는 타임스탬프(ms)가 필요함
    */
-  renderFrame(ctx, video, characterImg, scaleMultiplier = 1.35) {
+  _nextMonotonicTimestamp(hintMs) {
+    const candidate = Number.isFinite(hintMs) ? Math.round(hintMs) : Math.round(performance.now());
+    const ts = Math.max(this.lastDetectTimestampMs + 1, candidate);
+    this.lastDetectTimestampMs = ts;
+    return ts;
+  }
+
+  /**
+   * 검출 결과(result)를 현재 캔버스 위에 원근감(크기 + 3D 회전)에 맞춰 합성
+   */
+  _drawOverlays(ctx, result, characterImg, scaleMultiplier) {
+    if (!result || !result.faceLandmarks || result.faceLandmarks.length === 0) return;
     const w = ctx.canvas.width;
     const h = ctx.canvas.height;
-
-    ctx.drawImage(video, 0, 0, w, h);
-
-    if (!this.ready || !this.landmarker || !characterImg) return;
-    if (video.readyState < 2) return;
-
-    const nowMs = performance.now();
-    if (video.currentTime !== this.lastVideoTime) {
-      this.lastVideoTime = video.currentTime;
-      this.lastResult = this.landmarker.detectForVideo(video, nowMs);
-    }
-
-    const result = this.lastResult;
-    if (!result || !result.faceLandmarks || result.faceLandmarks.length === 0) return;
 
     for (let i = 0; i < result.faceLandmarks.length; i++) {
       const landmarks = result.faceLandmarks[i];
       const matrix = result.facialTransformationMatrixes?.[i]?.data;
 
-      // 얼굴 바운딩 박스 계산 (정규화 좌표 -> 캔버스 픽셀)
       let minX = 1, maxX = 0, minY = 1, maxY = 0;
       for (const pt of landmarks) {
         if (pt.x < minX) minX = pt.x;
@@ -87,21 +80,17 @@ export class FaceReplaceEngine {
       const cx = ((minX + maxX) / 2) * w;
       const cy = ((minY + maxY) / 2) * h;
 
-      // 3D 회전각(Roll, Yaw, Pitch) 추출
       let roll = 0;
       let yaw = 0;
       let pitch = 0;
 
       if (matrix && matrix.length === 16) {
-        // 4x4 column-major rotation matrix에서 오일러 각 근사 추출
         const m00 = matrix[0], m01 = matrix[1], m02 = matrix[2];
-        const m10 = matrix[4], m11 = matrix[5], m12 = matrix[6];
-        const m22 = matrix[10];
+        const m12 = matrix[6], m22 = matrix[10];
         roll = Math.atan2(m01, m00);
         yaw = Math.asin(Math.max(-1, Math.min(1, -m02)));
         pitch = Math.atan2(m12, m22);
       } else {
-        // 행렬 미지원 시 양쪽 눈(33, 263) 기울기로 Roll 계산
         const leftEye = landmarks[33];
         const rightEye = landmarks[263];
         if (leftEye && rightEye) {
@@ -109,7 +98,6 @@ export class FaceReplaceEngine {
         }
       }
 
-      // 원근감 반영: 고개를 옆(Yaw)이나 위아래(Pitch)로 돌릴 때 투영 폭/높이 압축
       const yawScale = Math.max(0.55, Math.cos(yaw * 0.85));
       const pitchScale = Math.max(0.65, Math.cos(pitch * 0.75));
       const drawW = faceW * scaleMultiplier * yawScale;
@@ -118,11 +106,41 @@ export class FaceReplaceEngine {
       ctx.save();
       ctx.translate(cx, cy);
       ctx.rotate(roll);
-      // 미세한 원근 기울기(skew) 적용
       ctx.transform(1, pitch * 0.12, -yaw * 0.15, 1, 0, 0);
       ctx.drawImage(characterImg, -drawW / 2, -drawH / 2, drawW, drawH);
       ctx.restore();
     }
+  }
+
+  /**
+   * 실시간 프리뷰용: <video> 프레임을 캔버스에 그리고 캐릭터 얼굴 합성
+   */
+  renderFrame(ctx, video, characterImg, scaleMultiplier = 1.35) {
+    const w = ctx.canvas.width;
+    const h = ctx.canvas.height;
+
+    ctx.drawImage(video, 0, 0, w, h);
+
+    if (!this.ready || !this.landmarker || !characterImg) return;
+    if (video.readyState < 2) return;
+
+    if (video.currentTime !== this.lastVideoTime) {
+      this.lastVideoTime = video.currentTime;
+      const ts = this._nextMonotonicTimestamp(performance.now());
+      this.lastResult = this.landmarker.detectForVideo(video, ts);
+    }
+
+    this._drawOverlays(ctx, this.lastResult, characterImg, scaleMultiplier);
+  }
+
+  /**
+   * MP4 내보내기용: 이미 프레임이 그려진 캔버스에서 얼굴을 검출하고 캐릭터 PNG를 합성
+   */
+  overlayFacesOnCanvas(ctx, characterImg, scaleMultiplier = 1.35) {
+    if (!this.ready || !this.landmarker || !characterImg) return;
+    const ts = this._nextMonotonicTimestamp(this.lastDetectTimestampMs + 33);
+    const result = this.landmarker.detectForVideo(ctx.canvas, ts);
+    this._drawOverlays(ctx, result, characterImg, scaleMultiplier);
   }
 }
 
@@ -135,7 +153,6 @@ export function createDefaultCharacterImage() {
   c.height = 256;
   const ctx = c.getContext('2d');
 
-  // 노란 헬멧/캐릭터 원형 얼굴
   ctx.fillStyle = '#fbbf24';
   ctx.beginPath();
   ctx.arc(128, 132, 108, 0, Math.PI * 2);
@@ -144,7 +161,6 @@ export function createDefaultCharacterImage() {
   ctx.strokeStyle = '#1f2937';
   ctx.stroke();
 
-  // 선글라스
   ctx.fillStyle = '#111827';
   ctx.beginPath();
   ctx.roundRect(52, 92, 68, 42, 12);
@@ -152,7 +168,6 @@ export function createDefaultCharacterImage() {
   ctx.fill();
   ctx.fillRect(116, 104, 24, 10);
 
-  // 웃는 입
   ctx.strokeStyle = '#1f2937';
   ctx.lineWidth = 10;
   ctx.lineCap = 'round';

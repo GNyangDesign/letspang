@@ -13,6 +13,7 @@
   },
   "dependencies": {
     "@mediapipe/tasks-vision": "^1.1.0",
+    "mp4-muxer": "^5.2.2",
     "mp4box": "^2.6.0"
   }
 }
