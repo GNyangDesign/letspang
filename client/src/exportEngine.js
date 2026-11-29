@@ -409,7 +409,13 @@ async function processAudioCutFast({
     return;
   }
 
+  // 컷 전체 오디오 샘플 수 계산 후 시작/끝 25ms 코사인 미세 페이드 적용 (팝 노이즈 제거)
+  const totalCutFrames = decodedAudio.reduce((sum, ad) => sum + ad.numberOfFrames, 0);
+  const sampleRateForFade = decodedAudio[0]?.sampleRate || targetSampleRate;
+  const fadeFrames = Math.min(Math.floor(sampleRateForFade * 0.025), Math.floor(totalCutFrames / 4));
+
   let runningUs = timelineOffsetUs;
+  let processedFrames = 0;
   for (const ad of decodedAudio) {
     try {
       throwIfAborted(signal);
@@ -429,7 +435,24 @@ async function processAudioCutFast({
             dest[f] = interleaved[f * srcCh + readCh];
           }
         }
+
+        // 시작 25ms 페이드 인 / 끝 25ms 페이드 아웃 (코사인 커브)
+        if (fadeFrames > 0) {
+          for (let f = 0; f < frames; f++) {
+            const globalIdx = processedFrames + f;
+            if (globalIdx < fadeFrames) {
+              const gain = 0.5 * (1 - Math.cos((Math.PI * globalIdx) / fadeFrames));
+              dest[f] *= gain;
+            } else if (globalIdx >= totalCutFrames - fadeFrames) {
+              const rem = totalCutFrames - 1 - globalIdx;
+              const gain = 0.5 * (1 - Math.cos((Math.PI * rem) / fadeFrames));
+              dest[f] *= gain;
+            }
+          }
+        }
       }
+
+      processedFrames += frames;
 
       const outData = new window.AudioData({
         format: 'f32-planar',
