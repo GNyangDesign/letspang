@@ -13,6 +13,10 @@ const state = {
   faceScale: 1.35,
   faceHoldMs: 250,
   characterImg: createDefaultCharacterImage(),
+  bgmFile: null,
+  bgmUrl: null,
+  originalVolume: 1,
+  bgmVolume: 0.25,
 };
 
 const faceEngine = new FaceReplaceEngine();
@@ -40,7 +44,16 @@ const faceScaleVal = document.getElementById('faceScaleVal');
 const faceHoldSelect = document.getElementById('faceHoldSelect');
 const faceEngineStatus = document.getElementById('faceEngineStatus');
 
+const bgmInput = document.getElementById('bgmInput');
+const bgmRemoveBtn = document.getElementById('bgmRemoveBtn');
+const bgmStatus = document.getElementById('bgmStatus');
+const originalVolRange = document.getElementById('originalVolRange');
+const originalVolVal = document.getElementById('originalVolVal');
+const bgmVolRange = document.getElementById('bgmVolRange');
+const bgmVolVal = document.getElementById('bgmVolVal');
+
 const sourceVideo = document.getElementById('sourceVideo');
+const bgmAudio = document.getElementById('bgmAudio');
 const previewCanvas = document.getElementById('previewCanvas');
 const ctx = previewCanvas.getContext('2d');
 const emptyOverlay = document.getElementById('emptyOverlay');
@@ -235,6 +248,50 @@ faceHoldSelect.addEventListener('change', (e) => {
 
 muteCheck.addEventListener('change', (e) => {
   sourceVideo.muted = e.target.checked;
+  bgmAudio.muted = e.target.checked;
+});
+
+// BGM 선택 / 제거 / 볼륨 조절
+bgmInput.addEventListener('change', (e) => {
+  const file = e.target.files?.[0];
+  if (!file) return;
+  if (state.bgmUrl) URL.revokeObjectURL(state.bgmUrl);
+  state.bgmFile = file;
+  state.bgmUrl = URL.createObjectURL(file);
+  bgmAudio.src = state.bgmUrl;
+  bgmAudio.volume = state.bgmVolume;
+  bgmAudio.muted = muteCheck.checked;
+  bgmRemoveBtn.classList.remove('hidden');
+  bgmStatus.textContent = `로드 중: ${file.name}`;
+  bgmAudio.onloadedmetadata = () => {
+    bgmStatus.textContent = `${file.name} (${formatTime(bgmAudio.duration)}) · 자동 반복`;
+  };
+  bgmInput.value = '';
+});
+
+bgmRemoveBtn.addEventListener('click', () => {
+  bgmAudio.pause();
+  bgmAudio.removeAttribute('src');
+  bgmAudio.load();
+  if (state.bgmUrl) URL.revokeObjectURL(state.bgmUrl);
+  state.bgmFile = null;
+  state.bgmUrl = null;
+  bgmRemoveBtn.classList.add('hidden');
+  bgmStatus.textContent = 'BGM 미선택 (원본 소리만 출력 · 자동 반복 및 엔딩 2초 페이드 지원)';
+});
+
+originalVolRange.addEventListener('input', (e) => {
+  const pct = Number(e.target.value);
+  state.originalVolume = pct / 100;
+  originalVolVal.textContent = String(pct);
+  sourceVideo.volume = state.originalVolume;
+});
+
+bgmVolRange.addEventListener('input', (e) => {
+  const pct = Number(e.target.value);
+  state.bgmVolume = pct / 100;
+  bgmVolVal.textContent = String(pct);
+  bgmAudio.volume = state.bgmVolume;
 });
 
 // 자동 컷 계산 실행
@@ -328,9 +385,20 @@ function selectCut(index, autoPlay = false) {
     previewCanvas.width = sourceVideo.videoWidth || 1280;
     previewCanvas.height = sourceVideo.videoHeight || 720;
     sourceVideo.currentTime = cut.start;
+    sourceVideo.volume = state.originalVolume;
     sourceVideo.muted = muteCheck.checked;
     if (autoPlay) {
       sourceVideo.play().catch(() => {});
+      if (state.bgmUrl) {
+        bgmAudio.volume = state.bgmVolume;
+        bgmAudio.muted = muteCheck.checked;
+        if (!state.playAllMode) {
+          bgmAudio.currentTime = 0;
+        }
+        bgmAudio.play().catch(() => {});
+      }
+    } else {
+      bgmAudio.pause();
     }
   };
 
@@ -363,6 +431,7 @@ playAllBtn.addEventListener('click', () => {
 pauseBtn.addEventListener('click', () => {
   state.playAllMode = false;
   sourceVideo.pause();
+  bgmAudio.pause();
 });
 
 // MP4 내보내기
@@ -372,6 +441,7 @@ exportMp4Btn.addEventListener('click', async () => {
   // 프리뷰 재생 중지
   state.playAllMode = false;
   sourceVideo.pause();
+  bgmAudio.pause();
 
   exportAbortController = new AbortController();
   exportMp4Btn.disabled = true;
@@ -393,6 +463,9 @@ exportMp4Btn.addEventListener('click', async () => {
       characterImg: state.characterImg,
       faceScale: state.faceScale,
       faceHoldMs: state.faceHoldMs,
+      bgmFile: state.bgmFile,
+      originalVolume: state.originalVolume,
+      bgmVolume: state.bgmVolume,
       signal: exportAbortController.signal,
       onProgress: ({ percent, message }) => {
         exportProgressFill.style.width = `${percent}%`;
@@ -461,6 +534,7 @@ function renderLoop() {
         selectCut(state.activeCutIndex + 1, true);
       } else {
         sourceVideo.pause();
+        bgmAudio.pause();
         state.playAllMode = false;
       }
     }

@@ -349,7 +349,136 @@ async function processVideoCutFast({
 }
 
 /**
- * MP4 고속 경로: 컷 1개의 오디오 구간을 비디오 실제 시작점과 길이에 맞춰 정밀 트리밍 → AAC 인코딩
+ * 로컬 BGM 오디오 파일을 디코딩하고 영상 오디오 샘플레이트/채널 수에 맞게 리샘플링
+ */
+async function prepareBgmData(bgmFile, targetSampleRate, targetChannels) {
+  if (!bgmFile) return null;
+  const arrayBuffer = await bgmFile.arrayBuffer();
+  const AudioCtx = window.AudioContext || window.webkitAudioContext;
+  const ctx = new AudioCtx();
+  let decoded;
+  try {
+    decoded = await ctx.decodeAudioData(arrayBuffer);
+  } finally {
+    await ctx.close();
+  }
+
+  let finalBuf = decoded;
+  if (decoded.sampleRate !== targetSampleRate || decoded.numberOfChannels < targetChannels) {
+    const outLength = Math.max(1, Math.ceil(decoded.duration * targetSampleRate));
+    const offline = new OfflineAudioContext(targetChannels, outLength, targetSampleRate);
+    const src = offline.createBufferSource();
+    src.buffer = decoded;
+    src.connect(offline.destination);
+    src.start(0);
+    finalBuf = await offline.startRendering();
+  }
+
+  const channels = [];
+  for (let ch = 0; ch < targetChannels; ch++) {
+    channels.push(finalBuf.getChannelData(Math.min(ch, finalBuf.numberOfChannels - 1)));
+  }
+  return {
+    sampleRate: targetSampleRate,
+    length: finalBuf.length,
+    channels,
+  };
+}
+
+/**
+ * 전체 타임라인 기준 globalSampleIdx 위치의 BGM 샘플값 반환 (자동 반복 + 엔딩 2초 페이드 아웃)
+ */
+function sampleBgmAt(bgmData, ch, globalSampleIdx, totalExpectedSamples) {
+  if (!bgmData || bgmData.length === 0) return 0;
+  const len = bgmData.length;
+  const loopIdx = ((globalSampleIdx % len) + len) % len;
+  let val = bgmData.channels[ch][loopIdx];
+
+  // 루프 경계 30ms 부드러운 페이드 (반복 시 틱 소리 방지)
+  const loopFade = Math.min(Math.floor(bgmData.sampleRate * 0.03), Math.floor(len / 8));
+  if (loopFade > 0) {
+    if (loopIdx < loopFade && globalSampleIdx >= len) {
+      val *= loopIdx / loopFade;
+    } else if (loopIdx >= len - loopFade) {
+      val *= (len - 1 - loopIdx) / loopFade;
+    }
+  }
+
+  // 전체 영상 엔딩 2초 BGM 자동 페이드 아웃
+  const endFade = Math.floor(bgmData.sampleRate * 2.0);
+  if (totalExpectedSamples > endFade && globalSampleIdx >= totalExpectedSamples - endFade) {
+    const rem = Math.max(0, totalExpectedSamples - globalSampleIdx);
+    val *= rem / endFade;
+  }
+
+  return val;
+}
+
+function softClip(x) {
+  if (x > 1) return 1;
+  if (x < -1) return -1;
+  return x;
+}
+
+/**
+ * 원본 오디오가 없는 컷에 대해 BGM 단독으로 오디오 프레임 생성 및 AAC 인코딩
+ */
+async function processBgmOnlyCut({
+  bgmData,
+  bgmVolume,
+  targetDurationUs,
+  timelineOffsetUs,
+  totalExpectedAudioSamples,
+  audioEncoder,
+  targetSampleRate,
+  targetChannels,
+  signal,
+}) {
+  if (!bgmData || !audioEncoder || bgmVolume <= 0) return;
+
+  const sampleRate = targetSampleRate;
+  const totalFrames = Math.max(1, Math.round((targetDurationUs / 1_000_000) * sampleRate));
+  const chunkSize = 1024;
+  const cutStartGlobalSample = Math.round((timelineOffsetUs / 1_000_000) * sampleRate);
+
+  let runningUs = timelineOffsetUs;
+  let offset = 0;
+
+  while (offset < totalFrames) {
+    throwIfAborted(signal);
+    const takeFrames = Math.min(chunkSize, totalFrames - offset);
+    const planar = new Float32Array(takeFrames * targetChannels);
+
+    for (let ch = 0; ch < targetChannels; ch++) {
+      const dest = planar.subarray(ch * takeFrames, (ch + 1) * takeFrames);
+      for (let f = 0; f < takeFrames; f++) {
+        const gIdx = cutStartGlobalSample + offset + f;
+        dest[f] = softClip(sampleBgmAt(bgmData, ch, gIdx, totalExpectedAudioSamples) * bgmVolume);
+      }
+    }
+
+    const outData = new window.AudioData({
+      format: 'f32-planar',
+      sampleRate,
+      numberOfFrames: takeFrames,
+      numberOfChannels: targetChannels,
+      timestamp: runningUs,
+      data: planar,
+    });
+
+    while (audioEncoder.encodeQueueSize > 20) {
+      await sleep(5);
+    }
+    audioEncoder.encode(outData);
+    outData.close();
+
+    offset += takeFrames;
+    runningUs += Math.round((takeFrames / sampleRate) * 1_000_000);
+  }
+}
+
+/**
+ * MP4 고속 경로: 컷 1개의 오디오 구간을 비디오 실제 시작점과 길이에 맞춰 정밀 트리밍 + BGM 믹싱 → AAC 인코딩
  */
 async function processAudioCutFast({
   media,
@@ -357,6 +486,10 @@ async function processAudioCutFast({
   actualStartSec,
   targetDurationUs,
   timelineOffsetUs,
+  totalExpectedAudioSamples,
+  bgmData,
+  originalVolume = 1,
+  bgmVolume = 0.25,
   audioEncoder,
   targetSampleRate,
   targetChannels,
@@ -434,6 +567,7 @@ async function processAudioCutFast({
   const actualTotalFrames = Math.min(decodedTotalFrames, targetTotalFrames);
   const fadeFrames = Math.min(Math.floor(sampleRate * 0.025), Math.floor(actualTotalFrames / 4));
 
+  const cutStartGlobalSample = Math.round((timelineOffsetUs / 1_000_000) * sampleRate);
   let runningUs = timelineOffsetUs;
   let processedFrames = 0;
 
@@ -463,17 +597,30 @@ async function processAudioCutFast({
         }
         dest.set(fullCh.subarray(0, takeFrames));
 
-        if (fadeFrames > 0) {
-          for (let f = 0; f < takeFrames; f++) {
-            const globalIdx = processedFrames + f;
-            if (globalIdx < fadeFrames) {
-              const gain = 0.5 * (1 - Math.cos((Math.PI * globalIdx) / fadeFrames));
-              dest[f] *= gain;
-            } else if (globalIdx >= actualTotalFrames - fadeFrames) {
-              const rem = actualTotalFrames - 1 - globalIdx;
-              const gain = 0.5 * (1 - Math.cos((Math.PI * rem) / fadeFrames));
-              dest[f] *= gain;
+        for (let f = 0; f < takeFrames; f++) {
+          const globalCutIdx = processedFrames + f;
+          let orig = dest[f] * originalVolume;
+
+          if (fadeFrames > 0) {
+            if (globalCutIdx < fadeFrames) {
+              orig *= 0.5 * (1 - Math.cos((Math.PI * globalCutIdx) / fadeFrames));
+            } else if (globalCutIdx >= actualTotalFrames - fadeFrames) {
+              const rem = actualTotalFrames - 1 - globalCutIdx;
+              orig *= 0.5 * (1 - Math.cos((Math.PI * rem) / fadeFrames));
             }
+          }
+
+          if (bgmData && bgmVolume > 0) {
+            const bgmVal =
+              sampleBgmAt(
+                bgmData,
+                ch,
+                cutStartGlobalSample + globalCutIdx,
+                totalExpectedAudioSamples
+              ) * bgmVolume;
+            dest[f] = softClip(orig + bgmVal);
+          } else {
+            dest[f] = softClip(orig);
           }
         }
       }
@@ -661,6 +808,10 @@ async function runExportPass({
   enableAudio,
   audioSampleRate,
   audioChannels,
+  bgmData,
+  originalVolume,
+  bgmVolume,
+  totalExpectedAudioSamples,
   hardwareAcceleration,
   forceFallbackVideo,
   faceEngine,
@@ -827,6 +978,23 @@ async function runExportPass({
           actualStartSec: cutResult.actualStartSec,
           targetDurationUs: cutResult.durationUs,
           timelineOffsetUs,
+          totalExpectedAudioSamples,
+          bgmData,
+          originalVolume,
+          bgmVolume,
+          audioEncoder,
+          targetSampleRate: audioSampleRate,
+          targetChannels: audioChannels,
+          signal,
+        });
+      } else if (enableAudio && bgmData) {
+        await processBgmOnlyCut({
+          bgmData,
+          bgmVolume,
+          targetDurationUs:
+            cutResult.durationUs > 0 ? cutResult.durationUs : Math.round(cut.duration * 1_000_000),
+          timelineOffsetUs,
+          totalExpectedAudioSamples,
           audioEncoder,
           targetSampleRate: audioSampleRate,
           targetChannels: audioChannels,
@@ -889,6 +1057,9 @@ export async function exportCutsToMp4({
   characterImg,
   faceScale,
   faceHoldMs,
+  bgmFile = null,
+  originalVolume = 1,
+  bgmVolume = 0.25,
   signal,
   onProgress,
 }) {
@@ -937,7 +1108,7 @@ export async function exportCutsToMp4({
   }
 
   let enableAudio = false;
-  if (hasAnyAudio && typeof window.AudioEncoder !== 'undefined') {
+  if ((hasAnyAudio || bgmFile) && typeof window.AudioEncoder !== 'undefined') {
     try {
       const aCheck = await window.AudioEncoder.isConfigSupported({
         codec: 'mp4a.40.2',
@@ -951,6 +1122,20 @@ export async function exportCutsToMp4({
     }
   }
 
+  let bgmData = null;
+  if (enableAudio && bgmFile) {
+    onProgress?.({ percent: 4, message: 'BGM 오디오 디코딩 및 리샘플링 중...' });
+    try {
+      bgmData = await prepareBgmData(bgmFile, audioSampleRate, audioChannels);
+    } catch (err) {
+      console.warn('BGM 디코딩 실패 (원본 오디오만 출력):', err);
+      bgmData = null;
+    }
+  }
+
+  const totalExpectedSec = cuts.reduce((sum, c) => sum + c.duration, 0);
+  const totalExpectedAudioSamples = Math.round(totalExpectedSec * audioSampleRate);
+
   const baseParams = {
     videos,
     cuts,
@@ -962,6 +1147,10 @@ export async function exportCutsToMp4({
     enableAudio,
     audioSampleRate,
     audioChannels,
+    bgmData,
+    originalVolume,
+    bgmVolume,
+    totalExpectedAudioSamples,
     faceEngine,
     faceReplaceEnabled,
     characterImg,

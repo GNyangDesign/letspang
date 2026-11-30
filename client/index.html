@@ -105,6 +105,26 @@
             </div>
             <div id="faceEngineStatus" class="status-text">얼굴 추적 모델 대기 중...</div>
           </section>
+
+          <section class="card">
+            <h2>4. 배경음악 (BGM)</h2>
+            <div class="bgm-actions">
+              <label class="secondary-btn upload-label">
+                BGM 오디오 선택 (MP3/WAV/M4A)
+                <input id="bgmInput" type="file" accept="audio/*,.mp3,.wav,.m4a,.aac,.ogg" hidden />
+              </label>
+              <button type="button" id="bgmRemoveBtn" class="icon-btn hidden" title="BGM 제거">✕ 제거</button>
+            </div>
+            <div id="bgmStatus" class="status-text">BGM 미선택 (원본 소리만 출력 · 자동 반복 및 엔딩 2초 페이드 지원)</div>
+            <div class="option-row" style="margin-top: 10px;">
+              <label for="originalVolRange">원본 현장음 (<span id="originalVolVal">100</span>%)</label>
+              <input id="originalVolRange" type="range" min="0" max="100" step="5" value="100" />
+            </div>
+            <div class="option-row">
+              <label for="bgmVolRange">BGM 음량 (<span id="bgmVolVal">25</span>%)</label>
+              <input id="bgmVolRange" type="range" min="0" max="100" step="5" value="25" />
+            </div>
+          </section>
         </aside>
 
         <!-- 우측 패널: 실시간 프리뷰 & 컷 타임라인 -->
@@ -116,6 +136,7 @@
             </div>
             <div class="canvas-stage">
               <video id="sourceVideo" playsinline muted crossOrigin="anonymous" hidden></video>
+              <audio id="bgmAudio" loop hidden></audio>
               <canvas id="previewCanvas" width="1280" height="720"></canvas>
               <div id="emptyOverlay" class="empty-overlay">
                 영상을 불러온 뒤 자동 컷 계산을 실행하면<br />
