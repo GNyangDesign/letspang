@@ -339,6 +339,7 @@ class LargeMp4AudioScanner {
     if (!this.file.name.toLowerCase().match(/\.(mp4|mov|m4v)$/)) return false;
 
     const mp4 = createMP4File();
+    mp4.allowInvalidBoxTypes = true;
     let readyInfo = null;
     mp4.onReady = (info) => {
       readyInfo = info;

@@ -56,6 +56,7 @@ async function parseMp4FileIndex(file) {
   if (!file.name.toLowerCase().match(/\.(mp4|mov|m4v)$/)) return null;
 
   const mp4 = createMP4File();
+  mp4.allowInvalidBoxTypes = true;
   let readyInfo = null;
   mp4.onReady = (info) => {
     readyInfo = info;
