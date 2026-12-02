@@ -577,6 +577,11 @@ body {
   font-weight: 600;
 }
 
+.motion-highlight {
+  background: rgba(168, 85, 247, 0.22);
+  color: #d8b4fe;
+}
+
 .motion-dynamic {
   background: rgba(245, 158, 11, 0.16);
   color: var(--warning);
