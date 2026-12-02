@@ -96,28 +96,51 @@ async function parseMp4FileIndex(file) {
     if (!vSupport.supported) return null;
 
     let audio = null;
-    if (readyInfo.audioTracks?.length && typeof window.AudioDecoder !== 'undefined') {
+    if (readyInfo.audioTracks?.length) {
       const aInfo = readyInfo.audioTracks[0];
       const aTrak = mp4.getTrackById(aInfo.id);
       if (aTrak?.samples?.length) {
-        const aConfig = {
-          codec: aInfo.codec || 'mp4a.40.2',
-          sampleRate: aInfo.audio?.sample_rate || 48000,
-          numberOfChannels: aInfo.audio?.channel_count || 2,
-        };
-        const aDesc = extractAudioDescription(aTrak);
-        if (aDesc) aConfig.description = aDesc;
-        try {
-          const aSupport = await window.AudioDecoder.isConfigSupported(aConfig);
-          if (aSupport.supported) {
-            audio = {
-              config: aConfig,
-              timescale: aInfo.timescale || aConfig.sampleRate,
-              samples: aTrak.samples,
-            };
+        const entry = aTrak?.mdia?.minf?.stbl?.stsd?.entries?.[0];
+        const rawType = (entry?.type || aInfo.codec || '').toLowerCase();
+        const sampleRate = aInfo.audio?.sample_rate || entry?.samplerate || 48000;
+        const numberOfChannels = aInfo.audio?.channel_count || entry?.channel_count || 2;
+        const bitsPerSample = aInfo.audio?.sample_size || entry?.samplesize || 16;
+
+        // 소니 XAVC-S / 액션캠 등의 비압축 LPCM 오디오 직접 디코딩 지원
+        if (['twos', 'sowt', 'lpcm', 'in24', 'fl32'].includes(rawType)) {
+          audio = {
+            isPcm: true,
+            pcmType: rawType,
+            bitsPerSample,
+            config: {
+              codec: rawType,
+              sampleRate,
+              numberOfChannels,
+            },
+            timescale: aInfo.timescale || sampleRate,
+            samples: aTrak.samples,
+          };
+        } else if (typeof window.AudioDecoder !== 'undefined') {
+          const aConfig = {
+            codec: aInfo.codec || 'mp4a.40.2',
+            sampleRate,
+            numberOfChannels,
+          };
+          const aDesc = extractAudioDescription(aTrak);
+          if (aDesc) aConfig.description = aDesc;
+          try {
+            const aSupport = await window.AudioDecoder.isConfigSupported(aConfig);
+            if (aSupport.supported) {
+              audio = {
+                isPcm: false,
+                config: aConfig,
+                timescale: aInfo.timescale || sampleRate,
+                samples: aTrak.samples,
+              };
+            }
+          } catch {
+            audio = null;
           }
-        } catch {
-          audio = null;
         }
       }
     }
@@ -478,6 +501,85 @@ async function processBgmOnlyCut({
 }
 
 /**
+ * 비압축 LPCM 바이트(twos/sowt/in24/fl32)를 WebCodecs AudioData(f32-planar)로 직접 변환
+ */
+function decodePcmChunkToAudioData(bytes, pcmType, bitsPerSample, sampleRate, channels, timestampUs) {
+  const bytesPerSample = Math.max(2, Math.floor(bitsPerSample / 8));
+  const frameBytes = bytesPerSample * channels;
+  const numFrames = Math.floor(bytes.byteLength / frameBytes);
+  if (numFrames <= 0) return null;
+
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const planar = new Float32Array(numFrames * channels);
+  const isBigEndian = pcmType === 'twos' || pcmType === 'lpcm';
+
+  for (let f = 0; f < numFrames; f++) {
+    const base = f * frameBytes;
+    for (let ch = 0; ch < channels; ch++) {
+      const off = base + ch * bytesPerSample;
+      let val = 0;
+      if (pcmType === 'fl32' && bytesPerSample === 4) {
+        val = view.getFloat32(off, true);
+      } else if (bytesPerSample === 3) {
+        // 24-bit signed PCM
+        const b0 = bytes[off];
+        const b1 = bytes[off + 1];
+        const b2 = bytes[off + 2];
+        let raw = isBigEndian ? (b0 << 16) | (b1 << 8) | b2 : b0 | (b1 << 8) | (b2 << 16);
+        if (raw & 0x800000) raw |= 0xff000000;
+        val = raw / 8388608;
+      } else {
+        // 16-bit signed PCM (twos = BE, sowt = LE)
+        val = view.getInt16(off, !isBigEndian) / 32768;
+      }
+      planar[ch * numFrames + f] = val;
+    }
+  }
+
+  return new window.AudioData({
+    format: 'f32-planar',
+    sampleRate,
+    numberOfFrames: numFrames,
+    numberOfChannels: channels,
+    timestamp: timestampUs,
+    data: planar,
+  });
+}
+
+/**
+ * 오디오 샘플들을 2MB 이하의 근접 바이트 그룹으로 묶어 분할 file.slice() 읽기
+ * (고비트레이트 비디오와 인터리브된 MP4에서도 12MB 제한 없이 100% 읽기 가능)
+ */
+async function readAudioSamplesBatched(file, targetSamples, signal, onSample) {
+  const MAX_BATCH_BYTES = 2 * 1024 * 1024;
+  let i = 0;
+  while (i < targetSamples.length) {
+    throwIfAborted(signal);
+    let batchEnd = i;
+    let minOff = targetSamples[i].offset;
+    let maxOff = targetSamples[i].offset + targetSamples[i].size;
+
+    while (batchEnd + 1 < targetSamples.length) {
+      const next = targetSamples[batchEnd + 1];
+      const nextMin = Math.min(minOff, next.offset);
+      const nextMax = Math.max(maxOff, next.offset + next.size);
+      if (nextMax - nextMin > MAX_BATCH_BYTES) break;
+      minOff = nextMin;
+      maxOff = nextMax;
+      batchEnd++;
+    }
+
+    const sliceBytes = new Uint8Array(await file.slice(minOff, maxOff).arrayBuffer());
+    for (let k = i; k <= batchEnd; k++) {
+      const s = targetSamples[k];
+      const rel = s.offset - minOff;
+      onSample(s, sliceBytes.subarray(rel, rel + s.size));
+    }
+    i = batchEnd + 1;
+  }
+}
+
+/**
  * MP4 고속 경로: 컷 1개의 오디오 구간을 비디오 실제 시작점과 길이에 맞춰 정밀 트리밍 + BGM 믹싱 → AAC 인코딩
  */
 async function processAudioCutFast({
@@ -497,7 +599,7 @@ async function processAudioCutFast({
 }) {
   if (!media?.audio || !audioEncoder) return;
 
-  const { samples, timescale, config } = media.audio;
+  const { samples, timescale, config, isPcm, pcmType, bitsPerSample } = media.audio;
   const baseCts = samples[0]?.cts || 0;
   const cutStartSec = Number.isFinite(actualStartSec) ? actualStartSec : cut.start;
   const cutDurSec =
@@ -514,48 +616,63 @@ async function processAudioCutFast({
   }
   if (targetSamples.length === 0) return;
 
-  let minOff = Infinity;
-  let maxOff = 0;
-  for (const s of targetSamples) {
-    if (s.offset < minOff) minOff = s.offset;
-    if (s.offset + s.size > maxOff) maxOff = s.offset + s.size;
-  }
-  if (maxOff <= minOff || maxOff - minOff > 12 * 1024 * 1024) return;
-
-  const sliceBytes = new Uint8Array(await media.file.slice(minOff, maxOff).arrayBuffer());
   const decodedAudio = [];
 
-  const decoder = new window.AudioDecoder({
-    output: (audioData) => {
-      decodedAudio.push(audioData);
-    },
-    error: () => {},
-  });
-
-  try {
-    decoder.configure(config);
-    for (const s of targetSamples) {
-      throwIfAborted(signal);
-      const rel = s.offset - minOff;
-      decoder.decode(
-        new window.EncodedAudioChunk({
-          type: 'key',
-          timestamp: Math.round(((s.cts - baseCts) / timescale) * 1_000_000),
-          duration: Math.round((s.duration / timescale) * 1_000_000),
-          data: sliceBytes.subarray(rel, rel + s.size),
-        })
-      );
-    }
-    await decoder.flush();
-    decoder.close();
-  } catch {
+  if (isPcm) {
     try {
-      decoder.close();
-    } catch {
-      // ignore
+      await readAudioSamplesBatched(media.file, targetSamples, signal, (s, data) => {
+        const tsUs = Math.round(((s.cts - baseCts) / timescale) * 1_000_000);
+        const ad = decodePcmChunkToAudioData(
+          data,
+          pcmType,
+          bitsPerSample,
+          config.sampleRate,
+          config.numberOfChannels,
+          tsUs
+        );
+        if (ad) decodedAudio.push(ad);
+      });
+    } catch (err) {
+      if (err.name === 'AbortError') throw err;
+      console.warn('LPCM 오디오 읽기 실패:', err);
+      while (decodedAudio.length > 0) decodedAudio.pop().close();
+      return;
     }
-    while (decodedAudio.length > 0) decodedAudio.pop().close();
-    return;
+  } else {
+    const decoder = new window.AudioDecoder({
+      output: (audioData) => {
+        decodedAudio.push(audioData);
+      },
+      error: (err) => {
+        console.warn('AudioDecoder 오류:', err);
+      },
+    });
+
+    try {
+      decoder.configure(config);
+      await readAudioSamplesBatched(media.file, targetSamples, signal, (s, data) => {
+        decoder.decode(
+          new window.EncodedAudioChunk({
+            type: 'key',
+            timestamp: Math.round(((s.cts - baseCts) / timescale) * 1_000_000),
+            duration: Math.round((s.duration / timescale) * 1_000_000),
+            data,
+          })
+        );
+      });
+      await decoder.flush();
+      decoder.close();
+    } catch (err) {
+      try {
+        decoder.close();
+      } catch {
+        // ignore
+      }
+      while (decodedAudio.length > 0) decodedAudio.pop().close();
+      if (err.name === 'AbortError') throw err;
+      console.warn('AudioDecoder 처리 실패:', err);
+      return;
+    }
   }
 
   if (decodedAudio.length === 0) return;
@@ -879,7 +996,9 @@ async function runExportPass({
   if (enableAudio) {
     audioEncoder = new window.AudioEncoder({
       output: (chunk, meta) => muxer.addAudioChunk(chunk, meta),
-      error: () => {},
+      error: (err) => {
+        console.warn('AudioEncoder 오류:', err);
+      },
     });
     audioEncoder.configure({
       codec: 'mp4a.40.2',
