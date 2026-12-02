@@ -3,6 +3,7 @@
  * + 대용량 MP4 분할 오디오 스냅 엔진
  */
 import { createFile as createMP4File } from 'mp4box';
+import { feedMp4MoovToBox } from './mp4MoovLoader.js';
 
 export const RHYTHM_PRESETS = {
   fast: { label: '빠른 호흡 (3~6초)', min: 3, max: 6, avg: 4.5 },
@@ -344,24 +345,8 @@ class LargeMp4AudioScanner {
     };
     mp4.onError = () => {};
 
-    const appendSlice = async (start, end) => {
-      const s = Math.max(0, start);
-      const e = Math.min(this.file.size, end);
-      if (e <= s) return;
-      const buf = await this.file.slice(s, e).arrayBuffer();
-      buf.fileStart = s;
-      mp4.appendBuffer(buf);
-    };
-
     try {
-      await appendSlice(0, 2 * 1024 * 1024);
-      if (!readyInfo && this.file.size > 2 * 1024 * 1024) {
-        for (const tailSize of [6 * 1024 * 1024, 24 * 1024 * 1024]) {
-          if (readyInfo) break;
-          const tailStart = Math.max(2 * 1024 * 1024, this.file.size - tailSize);
-          await appendSlice(tailStart, this.file.size);
-        }
-      }
+      await feedMp4MoovToBox(this.file, mp4);
 
       if (!readyInfo || !readyInfo.audioTracks?.length) return false;
 

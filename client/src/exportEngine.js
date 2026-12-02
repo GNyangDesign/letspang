@@ -6,6 +6,7 @@
  */
 import { createFile as createMP4File, DataStream, Endianness } from 'mp4box';
 import { Muxer, ArrayBufferTarget } from 'mp4-muxer';
+import { feedMp4MoovToBox } from './mp4MoovLoader.js';
 
 const DEFAULT_FPS = 30;
 
@@ -61,24 +62,8 @@ async function parseMp4FileIndex(file) {
   };
   mp4.onError = () => {};
 
-  const appendSlice = async (start, end) => {
-    const s = Math.max(0, start);
-    const e = Math.min(file.size, end);
-    if (e <= s) return;
-    const buf = await file.slice(s, e).arrayBuffer();
-    buf.fileStart = s;
-    mp4.appendBuffer(buf);
-  };
-
   try {
-    await appendSlice(0, 2 * 1024 * 1024);
-    if (!readyInfo && file.size > 2 * 1024 * 1024) {
-      for (const tailSize of [6 * 1024 * 1024, 24 * 1024 * 1024]) {
-        if (readyInfo) break;
-        const start = Math.max(2 * 1024 * 1024, file.size - tailSize);
-        await appendSlice(start, file.size);
-      }
-    }
+    await feedMp4MoovToBox(file, mp4);
 
     if (!readyInfo) return null;
 
