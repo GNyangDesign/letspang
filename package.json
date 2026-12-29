@@ -1,7 +1,7 @@
 {
   "name": "ultra-rough-cut",
   "version": "1.0.0",
-  "description": "Ultra Rough Cut - 100% Local Browser Auto Cut Editor & Perspective Face Replacement",
+  "description": "Ultra Rough Cut - 100% Local Browser Auto Cut Editor & Face Blur/Mosaic",
   "scripts": {
     "dev": "npm --prefix client run dev",
     "build": "npm --prefix client run build",

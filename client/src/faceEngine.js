@@ -1,13 +1,15 @@
 /**
- * 울트라 러프 컷 - MediaPipe Face Landmarker + 시간축 스무딩(깜빡임 완화) 합성 엔진
- * 25MB 정적 호스팅 제한 우회를 위해 WASM 및 AI 모델을 외부 CDN에서 로드
+ * 울트라 러프 컷 - MediaPipe FaceDetector (full_range) + 분할 확대 검출
+ * + 부드러운 타원 블러 / 모자이크 자동 가림 엔진
  */
-import { FaceLandmarker, FilesetResolver } from '@mediapipe/tasks-vision';
+import { FaceDetector, FilesetResolver } from '@mediapipe/tasks-vision';
 
 const WASM_CDN =
   'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.1.0/wasm';
-const MODEL_CDN =
-  'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task';
+const FULL_RANGE_MODEL_CDN =
+  'https://storage.googleapis.com/mediapipe-models/face_detector/blaze_face_full_range/float16/1/blaze_face_full_range.tflite';
+const SHORT_RANGE_MODEL_CDN =
+  'https://storage.googleapis.com/mediapipe-models/face_detector/blaze_face_short_range/float16/1/blaze_face_short_range.tflite';
 
 /**
  * 캔버스에 비율을 유지하며(contain/letterbox) 소스 프레임 그리기
@@ -27,39 +29,117 @@ export function drawContain(ctx, source, srcW, srcH, dstW, dstH) {
   return { x, y, width, height };
 }
 
-export class FaceReplaceEngine {
+function computeIoU(a, b) {
+  const x1 = Math.max(a.x1, b.x1);
+  const y1 = Math.max(a.y1, b.y1);
+  const x2 = Math.min(a.x2, b.x2);
+  const y2 = Math.min(a.y2, b.y2);
+  const interW = Math.max(0, x2 - x1);
+  const interH = Math.max(0, y2 - y1);
+  const interArea = interW * interH;
+  if (interArea <= 0) return 0;
+  const areaA = Math.max(0, a.x2 - a.x1) * Math.max(0, a.y2 - a.y1);
+  const areaB = Math.max(0, b.x2 - b.x1) * Math.max(0, b.y2 - b.y1);
+  return interArea / Math.max(1, areaA + areaB - interArea);
+}
+
+function applyNms(boxes, iouThreshold = 0.35) {
+  const sorted = [...boxes].sort((a, b) => b.score - a.score);
+  const kept = [];
+  for (const box of sorted) {
+    let suppressed = false;
+    for (const k of kept) {
+      if (computeIoU(box, k) >= iouThreshold) {
+        suppressed = true;
+        break;
+      }
+    }
+    if (!suppressed) kept.push(box);
+  }
+  return kept;
+}
+
+export class FacePrivacyEngine {
   constructor() {
-    this.landmarker = null;
+    this.detector = null;
     this.ready = false;
     this.loading = false;
     this.lastVideoTime = -1;
-    this.lastDetectTimestampMs = 0;
+    this.lastTileScan = null;
     this.lastExportFrameTimeMs = null;
-    this.lastResult = null;
-    this.trackedFaces = []; // 시간축 스무딩 + 유지(Hold-over)용 트랙 상태
+    this.trackedFaces = [];
+
+    this._tileCanvas = null;
+    this._tileCtx = null;
+    this._fxCanvas = null;
+    this._fxCtx = null;
+    this._tmpCanvas = null;
+    this._tmpCtx = null;
+  }
+
+  _ensureCanvas(keyCanvas, keyCtx, width, height) {
+    if (!this[keyCanvas]) {
+      const c = document.createElement('canvas');
+      this[keyCanvas] = c;
+      this[keyCtx] = c.getContext('2d');
+    }
+    const canvas = this[keyCanvas];
+    const w = Math.max(1, Math.round(width));
+    const h = Math.max(1, Math.round(height));
+    if (canvas.width !== w || canvas.height !== h) {
+      canvas.width = w;
+      canvas.height = h;
+    }
+    return { canvas, ctx: this[keyCtx] };
   }
 
   async init(onStatus) {
     if (this.ready || this.loading) return;
     this.loading = true;
     try {
-      onStatus?.('얼굴 추적 WASM/AI 모델 로드 중 (CDN)...');
+      onStatus?.('얼굴 검출 WASM/AI 모델 로드 중 (CDN)...');
       const vision = await FilesetResolver.forVisionTasks(WASM_CDN);
-      this.landmarker = await FaceLandmarker.createFromOptions(vision, {
-        baseOptions: {
-          modelAssetPath: MODEL_CDN,
+
+      const candidates = [
+        {
+          model: FULL_RANGE_MODEL_CDN,
           delegate: 'GPU',
+          label: '원거리 풀레인지 · GPU 가속',
         },
-        runningMode: 'VIDEO',
-        numFaces: 10,
-        minFaceDetectionConfidence: 0.5,
-        minFacePresenceConfidence: 0.5,
-        minTrackingConfidence: 0.5,
-        outputFacialTransformationMatrixes: true,
-        outputFaceBlendshapes: false,
-      });
-      this.ready = true;
-      onStatus?.('얼굴 추적 모델 준비 완료 (GPU 가속 · 최대 10명)');
+        {
+          model: SHORT_RANGE_MODEL_CDN,
+          delegate: 'GPU',
+          label: '근거리 모델 폴백 · GPU 가속',
+        },
+        {
+          model: FULL_RANGE_MODEL_CDN,
+          delegate: 'CPU',
+          label: '원거리 풀레인지 · CPU 모드',
+        },
+      ];
+
+      let lastErr = null;
+      for (const c of candidates) {
+        try {
+          this.detector = await FaceDetector.createFromOptions(vision, {
+            baseOptions: {
+              modelAssetPath: c.model,
+              delegate: c.delegate,
+            },
+            runningMode: 'IMAGE',
+            minDetectionConfidence: 0.35,
+            minSuppressionThreshold: 0.3,
+          });
+          this.ready = true;
+          onStatus?.(`얼굴 검출 모델 준비 완료 (${c.label})`);
+          return;
+        } catch (err) {
+          lastErr = err;
+          console.warn(`FaceDetector 초기화 실패(${c.label}):`, err);
+        }
+      }
+
+      throw lastErr || new Error('사용 가능한 얼굴 검출 모델을 찾지 못했습니다.');
     } catch (err) {
       console.error(err);
       onStatus?.(`얼굴 모델 로드 실패: ${err.message}`);
@@ -69,72 +149,134 @@ export class FaceReplaceEngine {
   }
 
   /**
-   * 컷 전환/시크 시 호출해 이전 컷의 얼굴 잔상이 남지 않도록 추적 상태 초기화
+   * 컷 전환/시크 시 호출해 이전 컷의 가림 잔상이 남지 않도록 추적 상태 초기화
    */
   resetTracking() {
     this.trackedFaces = [];
-    this.lastResult = null;
     this.lastVideoTime = -1;
     this.lastExportFrameTimeMs = null;
+    this.lastTileScan = null;
   }
 
   /**
-   * MediaPipe VIDEO 모드는 호출마다 엄격히 증가하는 타임스탬프(ms)가 필요함
+   * 일시정지 상태에서 검출 옵션 변경 시 현재 프레임 재검출 유도
    */
-  _nextMonotonicTimestamp(hintMs) {
-    const candidate = Number.isFinite(hintMs) ? Math.round(hintMs) : Math.round(performance.now());
-    const ts = Math.max(this.lastDetectTimestampMs + 1, candidate);
-    this.lastDetectTimestampMs = ts;
-    return ts;
+  invalidateCache() {
+    this.lastVideoTime = -1;
   }
 
-  _extractDetections(result, w, h, scaleMultiplier, offsetX = 0, offsetY = 0) {
-    if (!result || !result.faceLandmarks || result.faceLandmarks.length === 0) return [];
-    const list = [];
+  _collectMappedBoxes(result, scaleX, scaleY, offsetX, offsetY, outBoxes) {
+    const detections = result?.detections;
+    if (!detections || detections.length === 0) return;
 
-    for (let i = 0; i < result.faceLandmarks.length; i++) {
-      const landmarks = result.faceLandmarks[i];
-      const matrix = result.facialTransformationMatrixes?.[i]?.data;
+    for (const det of detections) {
+      const bb = det.boundingBox;
+      if (!bb) continue;
 
-      let minX = 1, maxX = 0, minY = 1, maxY = 0;
-      for (const pt of landmarks) {
-        if (pt.x < minX) minX = pt.x;
-        if (pt.x > maxX) maxX = pt.x;
-        if (pt.y < minY) minY = pt.y;
-        if (pt.y > maxY) maxY = pt.y;
+      const x1 = offsetX + bb.originX * scaleX;
+      const y1 = offsetY + bb.originY * scaleY;
+      const w = bb.width * scaleX;
+      const h = bb.height * scaleY;
+
+      // 극단적인 크기·종횡비 오탐 필터링
+      if (w < 10 || h < 10) continue;
+      const ratio = w / h;
+      if (ratio < 0.45 || ratio > 2.2) continue;
+
+      const score = det.categories?.[0]?.score ?? 0.5;
+      outBoxes.push({ x1, y1, x2: x1 + w, y2: y1 + h, score });
+    }
+  }
+
+  /**
+   * 전체 프레임 검출 + 선택적 겹침 2분할 타일 확대 검출 후 NMS 병합
+   * - source: <video> 또는 <canvas>
+   * - srcW/srcH: source 자체 크기
+   * - dstRect: 캔버스 내 실제 영상이 그려진 영역({ x, y, width, height })
+   * - sourceRegion: 타일 크롭 대상 영역({ sx, sy, sw, sh })
+   * - isFullCanvasCoord: source가 이미 dstRect를 포함하는 출력 캔버스인지 여부
+   */
+  _detectOnSource(source, srcW, srcH, dstRect, tileScan, sourceRegion, isFullCanvasCoord) {
+    const rawBoxes = [];
+
+    // 1) 전체 프레임 검출
+    try {
+      const fullResult = this.detector.detect(source);
+      if (isFullCanvasCoord) {
+        this._collectMappedBoxes(fullResult, 1, 1, 0, 0, rawBoxes);
+      } else {
+        this._collectMappedBoxes(
+          fullResult,
+          dstRect.width / Math.max(1, srcW),
+          dstRect.height / Math.max(1, srcH),
+          dstRect.x,
+          dstRect.y,
+          rawBoxes
+        );
+      }
+    } catch (err) {
+      console.warn('전체 프레임 얼굴 검출 오류:', err);
+    }
+
+    // 2) 원거리·광각 대응: 겹침 있는 2분할 타일 확대 재검출
+    const { sx, sy, sw, sh } = sourceRegion;
+    if (tileScan && sw >= 32 && sh >= 32) {
+      const aspect = sw / sh;
+      const tiles = [];
+
+      if (aspect > 1.2) {
+        const tw = Math.min(sw, Math.round(sw * 0.56));
+        tiles.push({ tx: sx, ty: sy, tw, th: sh });
+        tiles.push({ tx: sx + sw - tw, ty: sy, tw, th: sh });
+      } else if (aspect < 1 / 1.2) {
+        const th = Math.min(sh, Math.round(sh * 0.56));
+        tiles.push({ tx: sx, ty: sy, tw: sw, th });
+        tiles.push({ tx: sx, ty: sy + sh - th, tw: sw, th });
       }
 
-      const faceW = (maxX - minX) * w;
-      const faceH = (maxY - minY) * h;
-      const cx = offsetX + ((minX + maxX) / 2) * w;
-      const cy = offsetY + ((minY + maxY) / 2) * h;
+      const maxTileDim = 384;
+      for (const t of tiles) {
+        const tileScale = Math.min(1, maxTileDim / Math.max(t.tw, t.th));
+        const cw = Math.max(64, Math.round(t.tw * tileScale));
+        const ch = Math.max(64, Math.round(t.th * tileScale));
+        const { canvas: tileCanvas, ctx: tileCtx } = this._ensureCanvas(
+          '_tileCanvas',
+          '_tileCtx',
+          cw,
+          ch
+        );
 
-      let roll = 0;
-      let yaw = 0;
-      let pitch = 0;
+        tileCtx.drawImage(source, t.tx, t.ty, t.tw, t.th, 0, 0, cw, ch);
 
-      if (matrix && matrix.length === 16) {
-        const m00 = matrix[0], m01 = matrix[1], m02 = matrix[2];
-        const m12 = matrix[6], m22 = matrix[10];
-        roll = Math.atan2(m01, m00);
-        yaw = Math.asin(Math.max(-1, Math.min(1, -m02)));
-        pitch = Math.atan2(m12, m22);
-      } else {
-        const leftEye = landmarks[33];
-        const rightEye = landmarks[263];
-        if (leftEye && rightEye) {
-          roll = Math.atan2((rightEye.y - leftEye.y) * h, (rightEye.x - leftEye.x) * w);
+        try {
+          const tileResult = this.detector.detect(tileCanvas);
+          // 타일 픽셀 → sourceRegion 내 상대 위치 → dstRect 좌표로 매핑
+          const dstScaleX = dstRect.width / Math.max(1, sw);
+          const dstScaleY = dstRect.height / Math.max(1, sh);
+          const mapScaleX = (t.tw / cw) * dstScaleX;
+          const mapScaleY = (t.th / ch) * dstScaleY;
+          const mapOffX = dstRect.x + (t.tx - sx) * dstScaleX;
+          const mapOffY = dstRect.y + (t.ty - sy) * dstScaleY;
+          this._collectMappedBoxes(tileResult, mapScaleX, mapScaleY, mapOffX, mapOffY, rawBoxes);
+        } catch (err) {
+          console.warn('타일 얼굴 검출 오류:', err);
         }
       }
-
-      const yawScale = Math.max(0.55, Math.cos(yaw * 0.85));
-      const pitchScale = Math.max(0.65, Math.cos(pitch * 0.75));
-      const drawW = faceW * scaleMultiplier * yawScale;
-      const drawH = faceH * scaleMultiplier * pitchScale;
-
-      list.push({ cx, cy, drawW, drawH, roll, yaw, pitch });
     }
-    return list;
+
+    const merged = applyNms(rawBoxes, 0.35);
+    return merged.map((b) => {
+      const baseW = b.x2 - b.x1;
+      const baseH = b.y2 - b.y1;
+      return {
+        cx: (b.x1 + b.x2) / 2,
+        // 이마·눈썹 커버를 위해 중심을 미세하게 상향 보정
+        cy: (b.y1 + b.y2) / 2 - baseH * 0.04,
+        baseW,
+        baseH,
+        score: b.score,
+      };
+    });
   }
 
   /**
@@ -153,7 +295,7 @@ export class FaceReplaceEngine {
     }
 
     const matchedTracks = new Set();
-    const alpha = 0.65; // 1.0에 가까울수록 즉각 반응, 낮을수록 부드러움
+    const alpha = 0.65;
 
     for (const det of detections) {
       let bestIdx = -1;
@@ -163,7 +305,7 @@ export class FaceReplaceEngine {
         if (matchedTracks.has(t)) continue;
         const tr = this.trackedFaces[t];
         const dist = Math.hypot(tr.cx - det.cx, tr.cy - det.cy);
-        const maxGate = Math.max(tr.drawW, det.drawW, 80) * 1.1;
+        const maxGate = Math.max(tr.baseW, det.baseW, 60) * 1.4;
         if (dist < maxGate && dist < bestDist) {
           bestDist = dist;
           bestIdx = t;
@@ -178,15 +320,11 @@ export class FaceReplaceEngine {
         tr.vy = ((det.cy - tr.cy) / dt) * 0.5 + tr.vy * 0.5;
         tr.cx = tr.cx * (1 - alpha) + det.cx * alpha;
         tr.cy = tr.cy * (1 - alpha) + det.cy * alpha;
-        tr.drawW = tr.drawW * (1 - alpha) + det.drawW * alpha;
-        tr.drawH = tr.drawH * (1 - alpha) + det.drawH * alpha;
-        tr.roll = tr.roll * (1 - alpha) + det.roll * alpha;
-        tr.yaw = tr.yaw * (1 - alpha) + det.yaw * alpha;
-        tr.pitch = tr.pitch * (1 - alpha) + det.pitch * alpha;
+        tr.baseW = tr.baseW * (1 - alpha) + det.baseW * alpha;
+        tr.baseH = tr.baseH * (1 - alpha) + det.baseH * alpha;
         tr.lastSeenMs = nowMs;
         tr.lastUpdateMs = nowMs;
       } else {
-        // 신규 얼굴은 초상권 보호를 위해 즉시 추가
         this.trackedFaces.push({
           ...det,
           vx: 0,
@@ -198,7 +336,6 @@ export class FaceReplaceEngine {
       }
     }
 
-    // 놓친 트랙은 holdMs 이내면 속도 기반으로 살짝 따라가며 유지, 초과하면 제거
     const nextTracks = [];
     for (let t = 0; t < this.trackedFaces.length; t++) {
       const tr = this.trackedFaces[t];
@@ -217,117 +354,176 @@ export class FaceReplaceEngine {
     return this.trackedFaces;
   }
 
-  _drawFaces(ctx, faces, characterImg) {
+  _drawPrivacyEffects(ctx, faces, options = {}) {
+    if (!faces || faces.length === 0) return;
+
+    const { effect = 'blur', strength = 12, scale = 1.3 } = options;
+    const canvasW = ctx.canvas.width;
+    const canvasH = ctx.canvas.height;
+
     for (const f of faces) {
-      ctx.save();
-      ctx.translate(f.cx, f.cy);
-      ctx.rotate(f.roll);
-      ctx.transform(1, f.pitch * 0.12, -f.yaw * 0.15, 1, 0, 0);
-      ctx.drawImage(characterImg, -f.drawW / 2, -f.drawH / 2, f.drawW, f.drawH);
-      ctx.restore();
+      const rx = Math.max(8, (f.baseW * scale) / 2);
+      const ry = Math.max(8, (f.baseH * scale * 1.1) / 2);
+
+      const x0 = Math.max(0, Math.floor(f.cx - rx));
+      const y0 = Math.max(0, Math.floor(f.cy - ry));
+      const x1 = Math.min(canvasW, Math.ceil(f.cx + rx));
+      const y1 = Math.min(canvasH, Math.ceil(f.cy + ry));
+      const patchW = x1 - x0;
+      const patchH = y1 - y0;
+      if (patchW < 4 || patchH < 4) continue;
+
+      if (effect === 'mosaic') {
+        const blocks = Math.max(4, Math.round(24 - strength));
+        const mw = Math.max(2, blocks);
+        const mh = Math.max(2, Math.round(blocks * (patchH / patchW)));
+        const { canvas: tmpCanvas, ctx: tmpCtx } = this._ensureCanvas(
+          '_tmpCanvas',
+          '_tmpCtx',
+          mw,
+          mh
+        );
+        tmpCtx.imageSmoothingEnabled = true;
+        tmpCtx.drawImage(ctx.canvas, x0, y0, patchW, patchH, 0, 0, mw, mh);
+
+        ctx.save();
+        ctx.beginPath();
+        ctx.ellipse(f.cx, f.cy, rx, ry, 0, 0, Math.PI * 2);
+        ctx.clip();
+        ctx.imageSmoothingEnabled = false;
+        ctx.drawImage(tmpCanvas, 0, 0, mw, mh, x0, y0, patchW, patchH);
+        ctx.restore();
+        continue;
+      }
+
+      // 부드러운 타원 블러 (경계 페더링으로 이질감 최소화)
+      const blurPx = Math.max(4, Math.min(48, Math.round(strength * ((Math.max(rx, ry) * 2) / 140))));
+      const pad = Math.min(blurPx, 36);
+      const sx0 = Math.max(0, x0 - pad);
+      const sy0 = Math.max(0, y0 - pad);
+      const sx1 = Math.min(canvasW, x1 + pad);
+      const sy1 = Math.min(canvasH, y1 + pad);
+      const sw = sx1 - sx0;
+      const sh = sy1 - sy0;
+
+      const { canvas: tmpCanvas, ctx: tmpCtx } = this._ensureCanvas(
+        '_tmpCanvas',
+        '_tmpCtx',
+        patchW + pad * 2,
+        patchH + pad * 2
+      );
+      tmpCtx.clearRect(0, 0, tmpCanvas.width, tmpCanvas.height);
+      tmpCtx.drawImage(ctx.canvas, sx0, sy0, sw, sh, 0, 0, tmpCanvas.width, tmpCanvas.height);
+
+      const { canvas: fxCanvas, ctx: fxCtx } = this._ensureCanvas(
+        '_fxCanvas',
+        '_fxCtx',
+        patchW,
+        patchH
+      );
+      fxCtx.save();
+      fxCtx.globalCompositeOperation = 'source-over';
+      fxCtx.clearRect(0, 0, patchW, patchH);
+
+      if ('filter' in fxCtx) {
+        fxCtx.filter = `blur(${blurPx}px)`;
+        fxCtx.drawImage(tmpCanvas, pad, pad, patchW, patchH, 0, 0, patchW, patchH);
+        fxCtx.filter = 'none';
+      } else {
+        // filter 미지원 환경 폴백: 다운스케일 → 업스케일 스무딩
+        const dw = Math.max(2, Math.round(patchW / Math.max(2, blurPx * 0.6)));
+        const dh = Math.max(2, Math.round(patchH / Math.max(2, blurPx * 0.6)));
+        tmpCtx.imageSmoothingEnabled = true;
+        tmpCtx.drawImage(ctx.canvas, x0, y0, patchW, patchH, 0, 0, dw, dh);
+        fxCtx.imageSmoothingEnabled = true;
+        fxCtx.drawImage(tmpCanvas, 0, 0, dw, dh, 0, 0, patchW, patchH);
+      }
+
+      // 타원형 방사형 페더링 마스크
+      const localCx = f.cx - x0;
+      const localCy = f.cy - y0;
+      fxCtx.globalCompositeOperation = 'destination-in';
+      fxCtx.save();
+      fxCtx.translate(localCx, localCy);
+      fxCtx.scale(rx, ry);
+      const grad = fxCtx.createRadialGradient(0, 0, 0, 0, 0, 1);
+      grad.addColorStop(0, 'rgba(0,0,0,1)');
+      grad.addColorStop(0.62, 'rgba(0,0,0,0.95)');
+      grad.addColorStop(1, 'rgba(0,0,0,0)');
+      fxCtx.fillStyle = grad;
+      fxCtx.beginPath();
+      fxCtx.arc(0, 0, 1, 0, Math.PI * 2);
+      fxCtx.fill();
+      fxCtx.restore();
+      fxCtx.restore();
+
+      ctx.drawImage(fxCanvas, x0, y0);
     }
   }
 
   /**
-   * 실시간 프리뷰용: <video> 프레임을 비율 유지(레터박스)로 캔버스에 그리고 캐릭터 얼굴 합성
+   * 실시간 프리뷰용: <video> 프레임을 비율 유지(레터박스)로 캔버스에 그리고 얼굴 가림 합성
    */
-  renderFrame(ctx, video, characterImg, scaleMultiplier = 1.35, holdMs = 250) {
+  renderFrame(ctx, video, options = {}) {
     const w = ctx.canvas.width;
     const h = ctx.canvas.height;
+    const vw = video.videoWidth || w;
+    const vh = video.videoHeight || h;
 
-    const rect = drawContain(
-      ctx,
-      video,
-      video.videoWidth || w,
-      video.videoHeight || h,
-      w,
-      h
-    );
+    const rect = drawContain(ctx, video, vw, vh, w, h);
 
-    if (!this.ready || !this.landmarker || !characterImg) return;
+    if (!this.ready || !this.detector) return;
     if (video.readyState < 2) return;
 
-    if (video.currentTime !== this.lastVideoTime) {
+    const tileScan = Boolean(options.tileScan);
+    if (video.currentTime !== this.lastVideoTime || this.lastTileScan !== tileScan) {
       this.lastVideoTime = video.currentTime;
-      const ts = this._nextMonotonicTimestamp(performance.now());
-      this.lastResult = this.landmarker.detectForVideo(video, ts);
-      const detections = this._extractDetections(
-        this.lastResult,
-        rect.width,
-        rect.height,
-        scaleMultiplier,
-        rect.x,
-        rect.y
+      this.lastTileScan = tileScan;
+      const detections = this._detectOnSource(
+        video,
+        vw,
+        vh,
+        rect,
+        tileScan,
+        { sx: 0, sy: 0, sw: vw, sh: vh },
+        false
       );
-      this._updateTrackedFaces(detections, ts, holdMs);
+      this._updateTrackedFaces(detections, performance.now(), options.holdMs ?? 250);
     }
 
-    this._drawFaces(ctx, this.trackedFaces, characterImg);
+    this._drawPrivacyEffects(ctx, this.trackedFaces, options);
   }
 
   /**
-   * MP4 내보내기용: 이미 프레임이 그려진 캔버스에서 얼굴을 검출하고 캐릭터 PNG를 합성
-   * frameTimeMs: 컷 내 실제 프레임 경과 시간(ms) — 고프레임 영상에서 holdMs 오차 방지
+   * MP4 내보내기용: 이미 프레임이 그려진 캔버스에서 얼굴을 검출하고 블러/모자이크 합성
+   * frameTimeMs: 컷 내 실제 프레임 경과 시간(ms)
    */
-  overlayFacesOnCanvas(ctx, characterImg, scaleMultiplier = 1.35, holdMs = 250, frameTimeMs = null) {
-    if (!this.ready || !this.landmarker || !characterImg) return;
-    const hasFrameTime = Number.isFinite(frameTimeMs);
-    const deltaMs =
-      hasFrameTime && this.lastExportFrameTimeMs !== null
-        ? Math.max(1, frameTimeMs - this.lastExportFrameTimeMs)
-        : 33.33;
-    if (hasFrameTime) {
+  applyPrivacyOnCanvas(ctx, options = {}, frameTimeMs = null, contentRect = null) {
+    if (!this.ready || !this.detector) return;
+
+    const cw = ctx.canvas.width;
+    const ch = ctx.canvas.height;
+    const rect = contentRect || { x: 0, y: 0, width: cw, height: ch };
+
+    let trackNowMs;
+    if (Number.isFinite(frameTimeMs)) {
+      trackNowMs = frameTimeMs;
       this.lastExportFrameTimeMs = frameTimeMs;
+    } else {
+      trackNowMs = (this.lastExportFrameTimeMs ?? 0) + 33.33;
+      this.lastExportFrameTimeMs = trackNowMs;
     }
 
-    const mpTs = this._nextMonotonicTimestamp(
-      this.lastDetectTimestampMs + Math.max(1, Math.round(deltaMs))
+    const detections = this._detectOnSource(
+      ctx.canvas,
+      cw,
+      ch,
+      rect,
+      Boolean(options.tileScan),
+      { sx: rect.x, sy: rect.y, sw: rect.width, sh: rect.height },
+      true
     );
-    const trackNowMs = hasFrameTime ? frameTimeMs : mpTs;
-    const result = this.landmarker.detectForVideo(ctx.canvas, mpTs);
-    const detections = this._extractDetections(
-      result,
-      ctx.canvas.width,
-      ctx.canvas.height,
-      scaleMultiplier
-    );
-    const faces = this._updateTrackedFaces(detections, trackNowMs, holdMs);
-    this._drawFaces(ctx, faces, characterImg);
+    this._updateTrackedFaces(detections, trackNowMs, options.holdMs ?? 250);
+    this._drawPrivacyEffects(ctx, this.trackedFaces, options);
   }
-}
-
-/**
- * 캐릭터 PNG를 아직 올리지 않았을 때 바로 테스트할 수 있는 기본 캐릭터 얼굴 생성
- */
-export function createDefaultCharacterImage() {
-  const c = document.createElement('canvas');
-  c.width = 256;
-  c.height = 256;
-  const ctx = c.getContext('2d');
-
-  ctx.fillStyle = '#fbbf24';
-  ctx.beginPath();
-  ctx.arc(128, 132, 108, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.lineWidth = 10;
-  ctx.strokeStyle = '#1f2937';
-  ctx.stroke();
-
-  ctx.fillStyle = '#111827';
-  ctx.beginPath();
-  ctx.roundRect(52, 92, 68, 42, 12);
-  ctx.roundRect(136, 92, 68, 42, 12);
-  ctx.fill();
-  ctx.fillRect(116, 104, 24, 10);
-
-  ctx.strokeStyle = '#1f2937';
-  ctx.lineWidth = 10;
-  ctx.lineCap = 'round';
-  ctx.beginPath();
-  ctx.arc(128, 150, 42, 0.15 * Math.PI, 0.85 * Math.PI);
-  ctx.stroke();
-
-  const img = new Image();
-  img.src = c.toDataURL('image/png');
-  return img;
 }

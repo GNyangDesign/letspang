@@ -82,38 +82,44 @@
           </section>
 
           <section class="card">
-            <h2>3. 캐릭터 얼굴 교체 (원근감 합성)</h2>
-            <div class="face-controls">
-              <div class="face-preview-wrap">
-                <img id="characterPreview" alt="캐릭터 얼굴" />
-              </div>
-              <div class="face-actions">
-                <label class="secondary-btn upload-label">
-                  캐릭터 PNG 선택
-                  <input id="characterInput" type="file" accept="image/png,image/webp,image/jpeg" hidden />
-                </label>
-                <div class="option-row checkbox-row">
-                  <label>
-                    <input type="checkbox" id="faceReplaceCheck" checked />
-                    실시간 원근 얼굴 교체 활성화 (최대 10명)
-                  </label>
-                </div>
-                <div class="option-row">
-                  <label for="faceScaleRange">크기 배율 (<span id="faceScaleVal">1.35</span>x)</label>
-                  <input id="faceScaleRange" type="range" min="0.8" max="2.2" step="0.05" value="1.35" />
-                </div>
-                <div class="option-row">
-                  <label for="faceHoldSelect">깜빡임 완화 유지</label>
-                  <select id="faceHoldSelect">
-                    <option value="0">끔 (0초)</option>
-                    <option value="150">약하게 (0.15초)</option>
-                    <option value="250" selected>보통 (0.25초)</option>
-                    <option value="400">길게 (0.40초)</option>
-                  </select>
-                </div>
-              </div>
+            <h2>3. 얼굴 자동 가림 (블러 · 모자이크)</h2>
+            <div class="option-row checkbox-row">
+              <label>
+                <input type="checkbox" id="faceBlurCheck" checked />
+                얼굴 자동 가림 활성화
+              </label>
             </div>
-            <div id="faceEngineStatus" class="status-text">얼굴 추적 모델 대기 중...</div>
+            <div class="option-row">
+              <label for="faceEffectSelect">가림 방식</label>
+              <select id="faceEffectSelect">
+                <option value="blur" selected>부드러운 블러 (권장)</option>
+                <option value="mosaic">모자이크 (픽셀화)</option>
+              </select>
+            </div>
+            <div class="option-row">
+              <label for="faceStrengthRange">가림 강도 (<span id="faceStrengthVal">12</span>)</label>
+              <input id="faceStrengthRange" type="range" min="4" max="20" step="2" value="12" />
+            </div>
+            <div class="option-row">
+              <label for="faceScaleRange">커버 범위 (<span id="faceScaleVal">1.30</span>x)</label>
+              <input id="faceScaleRange" type="range" min="1.0" max="2.0" step="0.05" value="1.3" />
+            </div>
+            <div class="option-row checkbox-row">
+              <label>
+                <input type="checkbox" id="faceTileScanCheck" checked />
+                원거리·광각 분할 정밀 검출 (작은 얼굴 인식 향상)
+              </label>
+            </div>
+            <div class="option-row">
+              <label for="faceHoldSelect">깜빡임 완화 유지</label>
+              <select id="faceHoldSelect">
+                <option value="0">끔 (0초)</option>
+                <option value="150">약하게 (0.15초)</option>
+                <option value="250" selected>보통 (0.25초)</option>
+                <option value="400">길게 (0.40초)</option>
+              </select>
+            </div>
+            <div id="faceEngineStatus" class="status-text">얼굴 검출 모델 대기 중...</div>
           </section>
 
           <section class="card">
@@ -150,7 +156,7 @@
               <canvas id="previewCanvas" width="1280" height="720"></canvas>
               <div id="emptyOverlay" class="empty-overlay">
                 영상을 불러온 뒤 자동 컷 계산을 실행하면<br />
-                원근감 캐릭터 얼굴이 합성된 프리뷰를 바로 확인할 수 있습니다.
+                얼굴 자동 가림(블러/모자이크)이 적용된 프리뷰를 바로 확인할 수 있습니다.
               </div>
             </div>
             <div class="player-bar">

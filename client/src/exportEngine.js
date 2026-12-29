@@ -196,10 +196,8 @@ async function processVideoCutFast({
   ctx,
   videoEncoder,
   faceEngine,
-  faceReplaceEnabled,
-  characterImg,
-  faceScale,
-  faceHoldMs,
+  faceBlurEnabled,
+  faceOptions,
   fps = DEFAULT_FPS,
   frameDurationUs = Math.round(1_000_000 / fps),
   signal,
@@ -278,7 +276,7 @@ async function processVideoCutFast({
         lastOutRelUs = relUs;
         lastFrameDurUs = durUs;
 
-        drawContain(
+        const contentRect = drawContain(
           ctx,
           frame,
           frame.displayWidth || frame.codedWidth,
@@ -287,8 +285,8 @@ async function processVideoCutFast({
           canvas.height
         );
 
-        if (faceReplaceEnabled && faceEngine?.ready) {
-          faceEngine.overlayFacesOnCanvas(ctx, characterImg, faceScale, faceHoldMs, relUs / 1000);
+        if (faceBlurEnabled && faceEngine?.ready) {
+          faceEngine.applyPrivacyOnCanvas(ctx, faceOptions, relUs / 1000, contentRect);
         }
 
         while (videoEncoder.encodeQueueSize > 12) {
@@ -901,10 +899,8 @@ async function processVideoCutFallback({
   ctx,
   videoEncoder,
   faceEngine,
-  faceReplaceEnabled,
-  characterImg,
-  faceScale,
-  faceHoldMs,
+  faceBlurEnabled,
+  faceOptions,
   fps = DEFAULT_FPS,
   frameDurationUs = Math.round(1_000_000 / fps),
   signal,
@@ -939,7 +935,7 @@ async function processVideoCutFallback({
         video.currentTime = t;
       });
 
-      drawContain(
+      const contentRect = drawContain(
         ctx,
         video,
         video.videoWidth || canvas.width,
@@ -948,13 +944,12 @@ async function processVideoCutFallback({
         canvas.height
       );
 
-      if (faceReplaceEnabled && faceEngine?.ready) {
-        faceEngine.overlayFacesOnCanvas(
+      if (faceBlurEnabled && faceEngine?.ready) {
+        faceEngine.applyPrivacyOnCanvas(
           ctx,
-          characterImg,
-          faceScale,
-          faceHoldMs,
-          (f * frameDurationUs) / 1000
+          faceOptions,
+          (f * frameDurationUs) / 1000,
+          contentRect
         );
       }
 
@@ -1064,10 +1059,8 @@ async function runExportPass({
   forceFallbackVideo,
   fileHandle = null,
   faceEngine,
-  faceReplaceEnabled,
-  characterImg,
-  faceScale,
-  faceHoldMs,
+  faceBlurEnabled,
+  faceOptions,
   signal,
   onProgress,
 }) {
@@ -1191,10 +1184,8 @@ async function runExportPass({
             ctx,
             videoEncoder,
             faceEngine,
-            faceReplaceEnabled,
-            characterImg,
-            faceScale,
-            faceHoldMs,
+            faceBlurEnabled,
+            faceOptions,
             fps,
             frameDurationUs,
             signal,
@@ -1221,10 +1212,8 @@ async function runExportPass({
           ctx,
           videoEncoder,
           faceEngine,
-          faceReplaceEnabled,
-          characterImg,
-          faceScale,
-          faceHoldMs,
+          faceBlurEnabled,
+          faceOptions,
           fps,
           frameDurationUs,
           signal,
@@ -1379,10 +1368,8 @@ export async function exportCutsToMp4({
   qualityPreset = 'h264-high',
   fileHandle = null,
   faceEngine,
-  faceReplaceEnabled,
-  characterImg,
-  faceScale,
-  faceHoldMs,
+  faceBlurEnabled,
+  faceOptions,
   bgmFile = null,
   originalVolume = 1,
   bgmVolume = 0.25,
@@ -1484,10 +1471,8 @@ export async function exportCutsToMp4({
     totalExpectedAudioSamples,
     fileHandle,
     faceEngine,
-    faceReplaceEnabled,
-    characterImg,
-    faceScale,
-    faceHoldMs,
+    faceBlurEnabled,
+    faceOptions,
     signal,
     onProgress,
   };

@@ -314,38 +314,6 @@ body {
   color: var(--muted);
 }
 
-.face-controls {
-  display: flex;
-  gap: 12px;
-  align-items: center;
-}
-
-.face-preview-wrap {
-  width: 72px;
-  height: 72px;
-  border-radius: 10px;
-  background: var(--card);
-  border: 1px solid var(--border);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  overflow: hidden;
-  flex-shrink: 0;
-}
-
-.face-preview-wrap img {
-  width: 100%;
-  height: 100%;
-  object-fit: contain;
-}
-
-.face-actions {
-  flex: 1;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
 .upload-label {
   display: inline-block;
   text-align: center;

@@ -1,5 +1,5 @@
 import { loadVideoMetadata, generateAutoCuts, formatTime } from './cutEngine.js';
-import { FaceReplaceEngine, createDefaultCharacterImage, drawContain } from './faceEngine.js';
+import { FacePrivacyEngine, drawContain } from './faceEngine.js';
 import { exportCutsToMp4, computeOutputDimensions } from './exportEngine.js';
 
 // 앱 상태
@@ -9,18 +9,19 @@ const state = {
   cuts: [],
   activeCutIndex: -1,
   playAllMode: false,
-  faceReplaceEnabled: true,
-  faceScale: 1.35,
+  faceBlurEnabled: true,
+  faceEffect: 'blur',
+  faceStrength: 12,
+  faceScale: 1.3,
+  faceTileScan: true,
   faceHoldMs: 250,
-  characterImg: createDefaultCharacterImage(),
-  characterUrl: null,
   bgmFile: null,
   bgmUrl: null,
   originalVolume: 1,
   bgmVolume: 0.25,
 };
 
-const faceEngine = new FaceReplaceEngine();
+const faceEngine = new FacePrivacyEngine();
 
 // DOM 요소
 const dropZone = document.getElementById('dropZone');
@@ -37,11 +38,13 @@ const silenceSnapCheck = document.getElementById('silenceSnapCheck');
 const analyzeBtn = document.getElementById('analyzeBtn');
 const analyzeStatus = document.getElementById('analyzeStatus');
 
-const characterPreview = document.getElementById('characterPreview');
-const characterInput = document.getElementById('characterInput');
-const faceReplaceCheck = document.getElementById('faceReplaceCheck');
+const faceBlurCheck = document.getElementById('faceBlurCheck');
+const faceEffectSelect = document.getElementById('faceEffectSelect');
+const faceStrengthRange = document.getElementById('faceStrengthRange');
+const faceStrengthVal = document.getElementById('faceStrengthVal');
 const faceScaleRange = document.getElementById('faceScaleRange');
 const faceScaleVal = document.getElementById('faceScaleVal');
+const faceTileScanCheck = document.getElementById('faceTileScanCheck');
 const faceHoldSelect = document.getElementById('faceHoldSelect');
 const faceEngineStatus = document.getElementById('faceEngineStatus');
 
@@ -82,10 +85,19 @@ const timelineBar = document.getElementById('timelineBar');
 const cutList = document.getElementById('cutList');
 
 // 초기화
-characterPreview.src = state.characterImg.src;
 faceEngine.init((msg) => {
   faceEngineStatus.textContent = msg;
 });
+
+function getFaceOptions() {
+  return {
+    effect: state.faceEffect,
+    strength: state.faceStrength,
+    scale: state.faceScale,
+    tileScan: state.faceTileScan,
+    holdMs: state.faceHoldMs,
+  };
+}
 
 const VIDEO_EXT_RE = /\.(mp4|mov|m4v|webm|mkv|avi)$/i;
 
@@ -355,34 +367,28 @@ targetButtons.addEventListener('click', (e) => {
   state.targetMinutes = Number(btn.dataset.minutes);
 });
 
-// 캐릭터 PNG 업로드
-characterInput.addEventListener('change', (e) => {
-  const file = e.target.files?.[0];
-  if (!file) return;
-  const url = URL.createObjectURL(file);
-  const img = new Image();
-  img.onload = () => {
-    if (state.characterUrl) {
-      URL.revokeObjectURL(state.characterUrl);
-    }
-    state.characterUrl = url;
-    state.characterImg = img;
-    characterPreview.src = url;
-  };
-  img.onerror = () => {
-    URL.revokeObjectURL(url);
-  };
-  img.src = url;
-  characterInput.value = '';
+// 얼굴 자동 가림(블러/모자이크) 옵션
+faceBlurCheck.addEventListener('change', (e) => {
+  state.faceBlurEnabled = e.target.checked;
 });
 
-faceReplaceCheck.addEventListener('change', (e) => {
-  state.faceReplaceEnabled = e.target.checked;
+faceEffectSelect.addEventListener('change', (e) => {
+  state.faceEffect = e.target.value;
+});
+
+faceStrengthRange.addEventListener('input', (e) => {
+  state.faceStrength = Number(e.target.value);
+  faceStrengthVal.textContent = String(state.faceStrength);
 });
 
 faceScaleRange.addEventListener('input', (e) => {
   state.faceScale = Number(e.target.value);
   faceScaleVal.textContent = state.faceScale.toFixed(2);
+});
+
+faceTileScanCheck.addEventListener('change', (e) => {
+  state.faceTileScan = e.target.checked;
+  faceEngine.invalidateCache();
 });
 
 faceHoldSelect.addEventListener('change', (e) => {
@@ -787,10 +793,8 @@ exportMp4Btn.addEventListener('click', async () => {
       qualityPreset: exportQualitySelect.value,
       fileHandle,
       faceEngine,
-      faceReplaceEnabled: state.faceReplaceEnabled,
-      characterImg: state.characterImg,
-      faceScale: state.faceScale,
-      faceHoldMs: state.faceHoldMs,
+      faceBlurEnabled: state.faceBlurEnabled,
+      faceOptions: getFaceOptions(),
       bgmFile: state.bgmFile,
       originalVolume: state.originalVolume,
       bgmVolume: state.bgmVolume,
@@ -834,18 +838,12 @@ cancelExportBtn.addEventListener('click', () => {
   }
 });
 
-// 실시간 렌더링 루프 (원근감 얼굴 합성 + 컷 종료 지점 자동 정지/다음 컷 이동 + BGM 엔딩 2초 페이드)
+// 실시간 렌더링 루프 (얼굴 자동 가림 + 컷 종료 지점 자동 정지/다음 컷 이동 + BGM 엔딩 2초 페이드)
 function renderLoop() {
   const cut = state.cuts[state.activeCutIndex];
   if (cut && sourceVideo.readyState >= 2) {
-    if (state.faceReplaceEnabled) {
-      faceEngine.renderFrame(
-        ctx,
-        sourceVideo,
-        state.characterImg,
-        state.faceScale,
-        state.faceHoldMs
-      );
+    if (state.faceBlurEnabled) {
+      faceEngine.renderFrame(ctx, sourceVideo, getFaceOptions());
     } else {
       drawContain(
         ctx,
