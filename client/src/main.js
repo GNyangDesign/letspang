@@ -1,6 +1,6 @@
 import { loadVideoMetadata, generateAutoCuts, formatTime } from './cutEngine.js';
-import { FaceReplaceEngine, createDefaultCharacterImage } from './faceEngine.js';
-import { exportCutsToMp4 } from './exportEngine.js';
+import { FaceReplaceEngine, createDefaultCharacterImage, drawContain } from './faceEngine.js';
+import { exportCutsToMp4, computeOutputDimensions } from './exportEngine.js';
 
 // 앱 상태
 const state = {
@@ -13,6 +13,7 @@ const state = {
   faceScale: 1.35,
   faceHoldMs: 250,
   characterImg: createDefaultCharacterImage(),
+  characterUrl: null,
   bgmFile: null,
   bgmUrl: null,
   originalVolume: 1,
@@ -120,6 +121,70 @@ async function handleFiles(fileList) {
       : '영상 메타데이터를 읽지 못했습니다. 코덱(H.264/MP4)을 확인해 주세요.';
 }
 
+function getTotalCutsDuration() {
+  return state.cuts.reduce((acc, c) => acc + c.duration, 0);
+}
+
+function getCutTimelineOffset(index) {
+  let offset = 0;
+  for (let i = 0; i < index && i < state.cuts.length; i++) {
+    offset += state.cuts[i].duration;
+  }
+  return offset;
+}
+
+function syncBgmPosition(index, force = false) {
+  if (!state.bgmUrl || !bgmAudio.duration || !Number.isFinite(bgmAudio.duration)) return;
+  const expected = getCutTimelineOffset(index) % bgmAudio.duration;
+  if (force || Math.abs(bgmAudio.currentTime - expected) > 0.35) {
+    bgmAudio.currentTime = expected;
+  }
+}
+
+function syncPreviewCanvasSize() {
+  if (state.videos.length === 0) {
+    previewCanvas.width = 1280;
+    previewCanvas.height = 720;
+    return;
+  }
+  const out = computeOutputDimensions(state.videos, state.cuts, exportResolutionSelect.value);
+  const maxDim = 1280;
+  const scale = Math.min(1, maxDim / Math.max(out.width, out.height));
+  let pw = Math.round(out.width * scale);
+  let ph = Math.round(out.height * scale);
+  pw = Math.max(2, pw % 2 === 0 ? pw : pw + 1);
+  ph = Math.max(2, ph % 2 === 0 ? ph : ph + 1);
+  if (previewCanvas.width !== pw || previewCanvas.height !== ph) {
+    previewCanvas.width = pw;
+    previewCanvas.height = ph;
+  }
+}
+
+function clearCutsState(statusMsg) {
+  state.playAllMode = false;
+  sourceVideo.pause();
+  bgmAudio.pause();
+  bgmAudio.volume = state.bgmVolume;
+  sourceVideo.removeAttribute('src');
+  sourceVideo.load();
+  faceEngine.resetTracking();
+
+  state.cuts = [];
+  state.activeCutIndex = -1;
+  ctx.fillStyle = '#07080b';
+  ctx.fillRect(0, 0, previewCanvas.width, previewCanvas.height);
+
+  playCutBtn.disabled = true;
+  playAllBtn.disabled = true;
+  pauseBtn.disabled = true;
+  exportMp4Btn.disabled = true;
+  emptyOverlay.classList.remove('hidden');
+  currentCutLabel.textContent = '프리뷰 대기 중';
+  previewTime.textContent = '00:00.0 / 00:00.0';
+  if (statusMsg) analyzeStatus.textContent = statusMsg;
+  renderCuts();
+}
+
 function renderFileList() {
   fileListEl.innerHTML = '';
   const totalSec = state.videos.reduce((acc, v) => acc + v.duration, 0);
@@ -138,22 +203,47 @@ function renderFileList() {
   state.videos.forEach((v, idx) => {
     const li = document.createElement('li');
     li.className = 'file-item';
-    li.innerHTML = `
-      <div class="file-meta">
-        <span class="file-name" title="${v.file.name}">${idx + 1}. ${v.file.name}</span>
-        <span class="file-dur">${formatTime(v.duration)} · ${v.width}x${v.height}</span>
-      </div>
-      <div class="file-actions">
-        <button type="button" class="icon-btn" data-act="up" data-idx="${idx}">↑</button>
-        <button type="button" class="icon-btn" data-act="down" data-idx="${idx}">↓</button>
-        <button type="button" class="icon-btn" data-act="del" data-idx="${idx}">✕</button>
-      </div>
-    `;
+
+    const metaDiv = document.createElement('div');
+    metaDiv.className = 'file-meta';
+
+    const nameSpan = document.createElement('span');
+    nameSpan.className = 'file-name';
+    nameSpan.title = v.file.name;
+    nameSpan.textContent = `${idx + 1}. ${v.file.name}`;
+
+    const durSpan = document.createElement('span');
+    durSpan.className = 'file-dur';
+    durSpan.textContent = `${formatTime(v.duration)} · ${v.width}x${v.height}`;
+
+    metaDiv.append(nameSpan, durSpan);
+
+    const actionsDiv = document.createElement('div');
+    actionsDiv.className = 'file-actions';
+
+    const buttons = [
+      { act: 'up', label: '↑', disabled: idx === 0 },
+      { act: 'down', label: '↓', disabled: idx === state.videos.length - 1 },
+      { act: 'del', label: '✕', disabled: false },
+    ];
+    for (const b of buttons) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'icon-btn';
+      btn.dataset.act = b.act;
+      btn.dataset.idx = String(idx);
+      btn.disabled = b.disabled;
+      btn.textContent = b.label;
+      actionsDiv.appendChild(btn);
+    }
+
+    li.append(metaDiv, actionsDiv);
     fileListEl.appendChild(li);
   });
 }
 
 fileListEl.addEventListener('click', (e) => {
+  if (exportAbortController) return;
   const btn = e.target.closest('button[data-act]');
   if (!btn) return;
   const idx = Number(btn.dataset.idx);
@@ -161,11 +251,56 @@ fileListEl.addEventListener('click', (e) => {
 
   if (act === 'up' && idx > 0) {
     [state.videos[idx - 1], state.videos[idx]] = [state.videos[idx], state.videos[idx - 1]];
+    for (const cut of state.cuts) {
+      if (cut.fileIndex === idx) cut.fileIndex = idx - 1;
+      else if (cut.fileIndex === idx - 1) cut.fileIndex = idx;
+    }
+    if (state.cuts.length > 0) {
+      syncPreviewCanvasSize();
+      renderCuts();
+    }
   } else if (act === 'down' && idx < state.videos.length - 1) {
     [state.videos[idx + 1], state.videos[idx]] = [state.videos[idx], state.videos[idx + 1]];
+    for (const cut of state.cuts) {
+      if (cut.fileIndex === idx) cut.fileIndex = idx + 1;
+      else if (cut.fileIndex === idx + 1) cut.fileIndex = idx;
+    }
+    if (state.cuts.length > 0) {
+      syncPreviewCanvasSize();
+      renderCuts();
+    }
   } else if (act === 'del') {
-    URL.revokeObjectURL(state.videos[idx].url);
+    const removedUrl = state.videos[idx]?.url;
     state.videos.splice(idx, 1);
+
+    if (state.cuts.length > 0) {
+      const remainingCuts = state.cuts
+        .filter((c) => c.fileIndex !== idx)
+        .map((c, newIdx) => ({
+          ...c,
+          id: newIdx + 1,
+          fileIndex: c.fileIndex > idx ? c.fileIndex - 1 : c.fileIndex,
+        }));
+
+      if (remainingCuts.length === 0) {
+        clearCutsState('영상이 삭제되어 컷 목록이 초기화되었습니다.');
+      } else {
+        state.cuts = remainingCuts;
+        state.activeCutIndex = Math.max(0, Math.min(state.activeCutIndex, state.cuts.length - 1));
+        syncPreviewCanvasSize();
+        renderCuts();
+        selectCut(state.activeCutIndex, false);
+        analyzeStatus.textContent = `영상 삭제됨 · ${state.cuts.length}개 컷 유지`;
+      }
+    } else if (removedUrl && sourceVideo.src === removedUrl) {
+      sourceVideo.pause();
+      sourceVideo.removeAttribute('src');
+      sourceVideo.load();
+    }
+
+    if (removedUrl) {
+      URL.revokeObjectURL(removedUrl);
+    }
   }
   renderFileList();
 });
@@ -227,10 +362,18 @@ characterInput.addEventListener('change', (e) => {
   const url = URL.createObjectURL(file);
   const img = new Image();
   img.onload = () => {
+    if (state.characterUrl) {
+      URL.revokeObjectURL(state.characterUrl);
+    }
+    state.characterUrl = url;
     state.characterImg = img;
     characterPreview.src = url;
   };
+  img.onerror = () => {
+    URL.revokeObjectURL(url);
+  };
   img.src = url;
+  characterInput.value = '';
 });
 
 faceReplaceCheck.addEventListener('change', (e) => {
@@ -294,6 +437,10 @@ bgmVolRange.addEventListener('input', (e) => {
   bgmAudio.volume = state.bgmVolume;
 });
 
+exportResolutionSelect.addEventListener('change', () => {
+  syncPreviewCanvasSize();
+});
+
 // 자동 컷 계산 실행
 analyzeBtn.addEventListener('click', async () => {
   if (state.videos.length === 0) return;
@@ -310,6 +457,7 @@ analyzeBtn.addEventListener('click', async () => {
       },
     });
 
+    syncPreviewCanvasSize();
     renderCuts();
     if (state.cuts.length > 0) {
       selectCut(0, false);
@@ -318,6 +466,9 @@ analyzeBtn.addEventListener('click', async () => {
       pauseBtn.disabled = false;
       exportMp4Btn.disabled = false;
       emptyOverlay.classList.add('hidden');
+    } else {
+      clearCutsState('생성된 컷이 없습니다.');
+      return;
     }
     analyzeStatus.textContent = `완료: ${state.cuts.length}개 컷 생성됨`;
   } catch (err) {
@@ -328,16 +479,91 @@ analyzeBtn.addEventListener('click', async () => {
   }
 });
 
+function renumberCuts() {
+  state.cuts.forEach((c, i) => {
+    c.id = i + 1;
+  });
+}
+
+function trimCut(idx, edge, deltaSec) {
+  if (exportAbortController) return;
+  const cut = state.cuts[idx];
+  if (!cut) return;
+  const videoMeta = state.videos[cut.fileIndex];
+  const maxDur = videoMeta?.duration || cut.end;
+  const MIN_CUT_LEN = 0.5;
+
+  if (edge === 'start') {
+    const nextStart = Math.max(0, Math.min(cut.end - MIN_CUT_LEN, cut.start + deltaSec));
+    cut.start = Number(nextStart.toFixed(2));
+  } else {
+    const nextEnd = Math.min(maxDur, Math.max(cut.start + MIN_CUT_LEN, cut.end + deltaSec));
+    cut.end = Number(nextEnd.toFixed(2));
+  }
+  cut.duration = Number((cut.end - cut.start).toFixed(2));
+  cut.snapped = false;
+
+  renderCuts();
+  if (state.activeCutIndex === idx) {
+    currentCutLabel.textContent = `컷 #${cut.id} / ${state.cuts.length} · ${cut.fileName}`;
+    if (sourceVideo.currentTime < cut.start || sourceVideo.currentTime > cut.end) {
+      sourceVideo.currentTime = edge === 'start' ? cut.start : Math.max(cut.start, cut.end - 0.1);
+    }
+  }
+}
+
+function moveCut(idx, dir) {
+  if (exportAbortController) return;
+  const targetIdx = idx + dir;
+  if (targetIdx < 0 || targetIdx >= state.cuts.length) return;
+
+  [state.cuts[idx], state.cuts[targetIdx]] = [state.cuts[targetIdx], state.cuts[idx]];
+  renumberCuts();
+
+  if (state.activeCutIndex === idx) {
+    state.activeCutIndex = targetIdx;
+  } else if (state.activeCutIndex === targetIdx) {
+    state.activeCutIndex = idx;
+  }
+
+  if (idx === 0 || targetIdx === 0) {
+    syncPreviewCanvasSize();
+  }
+  renderCuts();
+  const activeCut = state.cuts[state.activeCutIndex];
+  if (activeCut) {
+    currentCutLabel.textContent = `컷 #${activeCut.id} / ${state.cuts.length} · ${activeCut.fileName}`;
+  }
+}
+
+function deleteCut(idx) {
+  if (exportAbortController) return;
+  if (idx < 0 || idx >= state.cuts.length) return;
+
+  state.cuts.splice(idx, 1);
+  if (state.cuts.length === 0) {
+    clearCutsState('모든 컷이 삭제되었습니다.');
+    return;
+  }
+  renumberCuts();
+  const nextActive = Math.max(0, Math.min(state.activeCutIndex, state.cuts.length - 1));
+  syncPreviewCanvasSize();
+  renderCuts();
+  selectCut(nextActive, false);
+}
+
 function renderCuts() {
   timelineBar.innerHTML = '';
   cutList.innerHTML = '';
 
-  const totalCutDur = state.cuts.reduce((acc, c) => acc + c.duration, 0);
+  const totalCutDur = getTotalCutsDuration();
   cutSummary.textContent = `${state.cuts.length}개 컷 · 예상 길이 ${formatTime(totalCutDur)}`;
 
   state.cuts.forEach((cut, idx) => {
     const seg = document.createElement('div');
     seg.className = 'timeline-seg';
+    if (idx === state.activeCutIndex) seg.classList.add('active');
+    seg.style.flex = String(Math.max(0.5, cut.duration));
     seg.title = `컷 #${cut.id} (${formatTime(cut.start)} ~ ${formatTime(cut.end)})`;
     seg.dataset.idx = String(idx);
     seg.addEventListener('click', () => selectCut(idx, true));
@@ -345,18 +571,91 @@ function renderCuts() {
 
     const card = document.createElement('div');
     card.className = 'cut-item';
+    if (idx === state.activeCutIndex) card.classList.add('active');
     card.dataset.idx = String(idx);
-    card.innerHTML = `
-      <div class="cut-item-top">
-        <span>컷 #${cut.id} (${cut.duration.toFixed(1)}s)</span>
-        <div class="cut-badges">
-          <span class="motion-badge motion-${cut.motionCode}">${cut.motionLabel}</span>
-          ${cut.snapped ? '<span class="cut-snap-badge">무음 스냅</span>' : ''}
-        </div>
-      </div>
-      <div>${formatTime(cut.start)} ~ ${formatTime(cut.end)}</div>
-      <div class="cut-item-file" title="${cut.fileName}">${cut.fileName}</div>
-    `;
+
+    const topRow = document.createElement('div');
+    topRow.className = 'cut-item-top';
+
+    const titleSpan = document.createElement('span');
+    titleSpan.textContent = `컷 #${cut.id} (${cut.duration.toFixed(1)}s)`;
+
+    const badgesDiv = document.createElement('div');
+    badgesDiv.className = 'cut-badges';
+
+    const motionBadge = document.createElement('span');
+    motionBadge.className = `motion-badge motion-${cut.motionCode}`;
+    motionBadge.textContent = cut.motionLabel;
+    badgesDiv.appendChild(motionBadge);
+
+    if (cut.snapped) {
+      const snapBadge = document.createElement('span');
+      snapBadge.className = 'cut-snap-badge';
+      snapBadge.textContent = '무음 스냅';
+      badgesDiv.appendChild(snapBadge);
+    }
+
+    topRow.append(titleSpan, badgesDiv);
+
+    const timeDiv = document.createElement('div');
+    timeDiv.textContent = `${formatTime(cut.start)} ~ ${formatTime(cut.end)}`;
+
+    const fileDiv = document.createElement('div');
+    fileDiv.className = 'cut-item-file';
+    fileDiv.title = cut.fileName;
+    fileDiv.textContent = cut.fileName;
+
+    const editBar = document.createElement('div');
+    editBar.className = 'cut-edit-bar';
+
+    const makeMiniBtn = (label, title, onClick, { disabled = false, danger = false } = {}) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = danger ? 'cut-mini-btn danger' : 'cut-mini-btn';
+      b.textContent = label;
+      b.title = title;
+      b.disabled = disabled;
+      b.addEventListener('click', (e) => {
+        e.stopPropagation();
+        onClick();
+      });
+      return b;
+    };
+
+    const trimGroup = document.createElement('div');
+    trimGroup.className = 'cut-edit-group';
+
+    const startLabel = document.createElement('span');
+    startLabel.className = 'cut-edit-label';
+    startLabel.textContent = '시작';
+    trimGroup.append(
+      startLabel,
+      makeMiniBtn('-', '시작 -0.5초', () => trimCut(idx, 'start', -0.5)),
+      makeMiniBtn('+', '시작 +0.5초', () => trimCut(idx, 'start', 0.5))
+    );
+
+    const endLabel = document.createElement('span');
+    endLabel.className = 'cut-edit-label';
+    endLabel.textContent = '끝';
+    trimGroup.append(
+      endLabel,
+      makeMiniBtn('-', '끝 -0.5초', () => trimCut(idx, 'end', -0.5)),
+      makeMiniBtn('+', '끝 +0.5초', () => trimCut(idx, 'end', 0.5))
+    );
+
+    const orderGroup = document.createElement('div');
+    orderGroup.className = 'cut-edit-group';
+    orderGroup.append(
+      makeMiniBtn('←', '앞으로 이동', () => moveCut(idx, -1), { disabled: idx === 0 }),
+      makeMiniBtn('→', '뒤로 이동', () => moveCut(idx, 1), {
+        disabled: idx === state.cuts.length - 1,
+      }),
+      makeMiniBtn('✕', '컷 삭제', () => deleteCut(idx), { danger: true })
+    );
+
+    editBar.append(trimGroup, orderGroup);
+
+    card.append(topRow, timeDiv, fileDiv, editBar);
     card.addEventListener('click', () => selectCut(idx, true));
     cutList.appendChild(card);
   });
@@ -371,7 +670,7 @@ function updateActiveCutUI() {
   });
 }
 
-function selectCut(index, autoPlay = false) {
+function selectCut(index, autoPlay = false, { forceBgmSync = true } = {}) {
   const cut = state.cuts[index];
   if (!cut) return;
 
@@ -379,11 +678,10 @@ function selectCut(index, autoPlay = false) {
   state.activeCutIndex = index;
   updateActiveCutUI();
   currentCutLabel.textContent = `컷 #${cut.id} / ${state.cuts.length} · ${cut.fileName}`;
+  syncPreviewCanvasSize();
 
   const needsSrcChange = sourceVideo.src !== cut.url;
   const seekAndMaybePlay = () => {
-    previewCanvas.width = sourceVideo.videoWidth || 1280;
-    previewCanvas.height = sourceVideo.videoHeight || 720;
     sourceVideo.currentTime = cut.start;
     sourceVideo.volume = state.originalVolume;
     sourceVideo.muted = muteCheck.checked;
@@ -392,13 +690,12 @@ function selectCut(index, autoPlay = false) {
       if (state.bgmUrl) {
         bgmAudio.volume = state.bgmVolume;
         bgmAudio.muted = muteCheck.checked;
-        if (!state.playAllMode) {
-          bgmAudio.currentTime = 0;
-        }
+        syncBgmPosition(index, forceBgmSync);
         bgmAudio.play().catch(() => {});
       }
     } else {
       bgmAudio.pause();
+      bgmAudio.volume = state.bgmVolume;
     }
   };
 
@@ -432,16 +729,46 @@ pauseBtn.addEventListener('click', () => {
   state.playAllMode = false;
   sourceVideo.pause();
   bgmAudio.pause();
+  bgmAudio.volume = state.bgmVolume;
 });
 
 // MP4 내보내기
 exportMp4Btn.addEventListener('click', async () => {
   if (state.cuts.length === 0 || exportAbortController) return;
 
+  const now = new Date();
+  const stamp = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}${String(
+    now.getDate()
+  ).padStart(2, '0')}_${String(now.getHours()).padStart(2, '0')}${String(
+    now.getMinutes()
+  ).padStart(2, '0')}`;
+  const suggestedName = `ultra-rough-cut_${stamp}.mp4`;
+
+  // 대용량 파일 메모리 적재 방지를 위해 디스크 직접 스트리밍 저장 위치 선택 (Chrome/Edge)
+  let fileHandle = null;
+  if (typeof window.showSaveFilePicker === 'function') {
+    try {
+      fileHandle = await window.showSaveFilePicker({
+        suggestedName,
+        types: [
+          {
+            description: 'MP4 Video',
+            accept: { 'video/mp4': ['.mp4'] },
+          },
+        ],
+      });
+    } catch (err) {
+      if (err.name === 'AbortError') return;
+      console.warn('저장 위치 선택기 오류, 메모리 다운로드로 폴백:', err);
+      fileHandle = null;
+    }
+  }
+
   // 프리뷰 재생 중지
   state.playAllMode = false;
   sourceVideo.pause();
   bgmAudio.pause();
+  bgmAudio.volume = state.bgmVolume;
 
   exportAbortController = new AbortController();
   exportMp4Btn.disabled = true;
@@ -453,11 +780,12 @@ exportMp4Btn.addEventListener('click', async () => {
   exportProgressMsg.textContent = '내보내기 준비 중...';
 
   try {
-    const blob = await exportCutsToMp4({
+    const result = await exportCutsToMp4({
       videos: state.videos,
       cuts: state.cuts,
       resolution: exportResolutionSelect.value,
       qualityPreset: exportQualitySelect.value,
+      fileHandle,
       faceEngine,
       faceReplaceEnabled: state.faceReplaceEnabled,
       characterImg: state.characterImg,
@@ -474,21 +802,17 @@ exportMp4Btn.addEventListener('click', async () => {
       },
     });
 
-    // 자동 다운로드 트리거
-    const now = new Date();
-    const stamp = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}${String(
-      now.getDate()
-    ).padStart(2, '0')}_${String(now.getHours()).padStart(2, '0')}${String(
-      now.getMinutes()
-    ).padStart(2, '0')}`;
-    const downloadUrl = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = downloadUrl;
-    a.download = `ultra-rough-cut_${stamp}.mp4`;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(downloadUrl), 60_000);
+    if (!result.savedToDisk && result.blob) {
+      // 스트리밍 미지원 환경: 자동 다운로드 트리거
+      const downloadUrl = URL.createObjectURL(result.blob);
+      const a = document.createElement('a');
+      a.href = downloadUrl;
+      a.download = suggestedName;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(downloadUrl), 60_000);
+    }
   } catch (err) {
     if (err.name === 'AbortError') {
       exportProgressMsg.textContent = '내보내기가 취소되었습니다.';
@@ -498,7 +822,7 @@ exportMp4Btn.addEventListener('click', async () => {
     }
   } finally {
     exportAbortController = null;
-    exportMp4Btn.disabled = false;
+    exportMp4Btn.disabled = state.cuts.length === 0;
     analyzeBtn.disabled = state.videos.length === 0;
     cancelExportBtn.classList.add('hidden');
   }
@@ -510,7 +834,7 @@ cancelExportBtn.addEventListener('click', () => {
   }
 });
 
-// 실시간 렌더링 루프 (원근감 얼굴 합성 + 컷 종료 지점 자동 정지/다음 컷 이동)
+// 실시간 렌더링 루프 (원근감 얼굴 합성 + 컷 종료 지점 자동 정지/다음 컷 이동 + BGM 엔딩 2초 페이드)
 function renderLoop() {
   const cut = state.cuts[state.activeCutIndex];
   if (cut && sourceVideo.readyState >= 2) {
@@ -523,18 +847,36 @@ function renderLoop() {
         state.faceHoldMs
       );
     } else {
-      ctx.drawImage(sourceVideo, 0, 0, previewCanvas.width, previewCanvas.height);
+      drawContain(
+        ctx,
+        sourceVideo,
+        sourceVideo.videoWidth || previewCanvas.width,
+        sourceVideo.videoHeight || previewCanvas.height,
+        previewCanvas.width,
+        previewCanvas.height
+      );
     }
 
     const relCur = Math.max(0, sourceVideo.currentTime - cut.start);
     previewTime.textContent = `${relCur.toFixed(1)}s / ${cut.duration.toFixed(1)}s`;
 
+    if (!sourceVideo.paused && state.bgmUrl) {
+      const totalDur = getTotalCutsDuration();
+      const curTimelineSec = getCutTimelineOffset(state.activeCutIndex) + relCur;
+      let fadeFactor = 1.0;
+      if (totalDur > 2.0 && curTimelineSec >= totalDur - 2.0) {
+        fadeFactor = Math.max(0, Math.min(1, (totalDur - curTimelineSec) / 2.0));
+      }
+      bgmAudio.volume = Math.max(0, Math.min(1, state.bgmVolume * fadeFactor));
+    }
+
     if (!sourceVideo.paused && sourceVideo.currentTime >= cut.end) {
       if (state.playAllMode && state.activeCutIndex + 1 < state.cuts.length) {
-        selectCut(state.activeCutIndex + 1, true);
+        selectCut(state.activeCutIndex + 1, true, { forceBgmSync: false });
       } else {
         sourceVideo.pause();
         bgmAudio.pause();
+        bgmAudio.volume = state.bgmVolume;
         state.playAllMode = false;
       }
     }

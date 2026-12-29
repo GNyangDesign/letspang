@@ -5,9 +5,27 @@
 import { FaceLandmarker, FilesetResolver } from '@mediapipe/tasks-vision';
 
 const WASM_CDN =
-  'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.18/wasm';
+  'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.1.0/wasm';
 const MODEL_CDN =
   'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task';
+
+/**
+ * 캔버스에 비율을 유지하며(contain/letterbox) 소스 프레임 그리기
+ * 그린 영역의 위치/크기({ x, y, width, height })를 반환
+ */
+export function drawContain(ctx, source, srcW, srcH, dstW, dstH) {
+  ctx.fillStyle = '#000000';
+  ctx.fillRect(0, 0, dstW, dstH);
+  const safeSrcW = Math.max(1, srcW || dstW);
+  const safeSrcH = Math.max(1, srcH || dstH);
+  const scale = Math.min(dstW / safeSrcW, dstH / safeSrcH);
+  const width = Math.round(safeSrcW * scale);
+  const height = Math.round(safeSrcH * scale);
+  const x = Math.round((dstW - width) / 2);
+  const y = Math.round((dstH - height) / 2);
+  ctx.drawImage(source, x, y, width, height);
+  return { x, y, width, height };
+}
 
 export class FaceReplaceEngine {
   constructor() {
@@ -16,6 +34,7 @@ export class FaceReplaceEngine {
     this.loading = false;
     this.lastVideoTime = -1;
     this.lastDetectTimestampMs = 0;
+    this.lastExportFrameTimeMs = null;
     this.lastResult = null;
     this.trackedFaces = []; // 시간축 스무딩 + 유지(Hold-over)용 트랙 상태
   }
@@ -56,6 +75,7 @@ export class FaceReplaceEngine {
     this.trackedFaces = [];
     this.lastResult = null;
     this.lastVideoTime = -1;
+    this.lastExportFrameTimeMs = null;
   }
 
   /**
@@ -68,7 +88,7 @@ export class FaceReplaceEngine {
     return ts;
   }
 
-  _extractDetections(result, w, h, scaleMultiplier) {
+  _extractDetections(result, w, h, scaleMultiplier, offsetX = 0, offsetY = 0) {
     if (!result || !result.faceLandmarks || result.faceLandmarks.length === 0) return [];
     const list = [];
 
@@ -86,8 +106,8 @@ export class FaceReplaceEngine {
 
       const faceW = (maxX - minX) * w;
       const faceH = (maxY - minY) * h;
-      const cx = ((minX + maxX) / 2) * w;
-      const cy = ((minY + maxY) / 2) * h;
+      const cx = offsetX + ((minX + maxX) / 2) * w;
+      const cy = offsetY + ((minY + maxY) / 2) * h;
 
       let roll = 0;
       let yaw = 0;
@@ -153,7 +173,7 @@ export class FaceReplaceEngine {
       if (bestIdx >= 0) {
         matchedTracks.add(bestIdx);
         const tr = this.trackedFaces[bestIdx];
-        const dt = Math.max(16, nowMs - tr.lastUpdateMs);
+        const dt = Math.max(1, nowMs - tr.lastUpdateMs);
         tr.vx = ((det.cx - tr.cx) / dt) * 0.5 + tr.vx * 0.5;
         tr.vy = ((det.cy - tr.cy) / dt) * 0.5 + tr.vy * 0.5;
         tr.cx = tr.cx * (1 - alpha) + det.cx * alpha;
@@ -209,13 +229,20 @@ export class FaceReplaceEngine {
   }
 
   /**
-   * 실시간 프리뷰용: <video> 프레임을 캔버스에 그리고 캐릭터 얼굴 합성
+   * 실시간 프리뷰용: <video> 프레임을 비율 유지(레터박스)로 캔버스에 그리고 캐릭터 얼굴 합성
    */
   renderFrame(ctx, video, characterImg, scaleMultiplier = 1.35, holdMs = 250) {
     const w = ctx.canvas.width;
     const h = ctx.canvas.height;
 
-    ctx.drawImage(video, 0, 0, w, h);
+    const rect = drawContain(
+      ctx,
+      video,
+      video.videoWidth || w,
+      video.videoHeight || h,
+      w,
+      h
+    );
 
     if (!this.ready || !this.landmarker || !characterImg) return;
     if (video.readyState < 2) return;
@@ -224,7 +251,14 @@ export class FaceReplaceEngine {
       this.lastVideoTime = video.currentTime;
       const ts = this._nextMonotonicTimestamp(performance.now());
       this.lastResult = this.landmarker.detectForVideo(video, ts);
-      const detections = this._extractDetections(this.lastResult, w, h, scaleMultiplier);
+      const detections = this._extractDetections(
+        this.lastResult,
+        rect.width,
+        rect.height,
+        scaleMultiplier,
+        rect.x,
+        rect.y
+      );
       this._updateTrackedFaces(detections, ts, holdMs);
     }
 
@@ -233,18 +267,31 @@ export class FaceReplaceEngine {
 
   /**
    * MP4 내보내기용: 이미 프레임이 그려진 캔버스에서 얼굴을 검출하고 캐릭터 PNG를 합성
+   * frameTimeMs: 컷 내 실제 프레임 경과 시간(ms) — 고프레임 영상에서 holdMs 오차 방지
    */
-  overlayFacesOnCanvas(ctx, characterImg, scaleMultiplier = 1.35, holdMs = 250) {
+  overlayFacesOnCanvas(ctx, characterImg, scaleMultiplier = 1.35, holdMs = 250, frameTimeMs = null) {
     if (!this.ready || !this.landmarker || !characterImg) return;
-    const ts = this._nextMonotonicTimestamp(this.lastDetectTimestampMs + 33);
-    const result = this.landmarker.detectForVideo(ctx.canvas, ts);
+    const hasFrameTime = Number.isFinite(frameTimeMs);
+    const deltaMs =
+      hasFrameTime && this.lastExportFrameTimeMs !== null
+        ? Math.max(1, frameTimeMs - this.lastExportFrameTimeMs)
+        : 33.33;
+    if (hasFrameTime) {
+      this.lastExportFrameTimeMs = frameTimeMs;
+    }
+
+    const mpTs = this._nextMonotonicTimestamp(
+      this.lastDetectTimestampMs + Math.max(1, Math.round(deltaMs))
+    );
+    const trackNowMs = hasFrameTime ? frameTimeMs : mpTs;
+    const result = this.landmarker.detectForVideo(ctx.canvas, mpTs);
     const detections = this._extractDetections(
       result,
       ctx.canvas.width,
       ctx.canvas.height,
       scaleMultiplier
     );
-    const faces = this._updateTrackedFaces(detections, ts, holdMs);
+    const faces = this._updateTrackedFaces(detections, trackNowMs, holdMs);
     this._drawFaces(ctx, faces, characterImg);
   }
 }

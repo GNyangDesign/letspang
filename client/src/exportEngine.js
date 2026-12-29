@@ -5,8 +5,9 @@
  * - 하드웨어 인코더 실패 시 소프트웨어 H.264 인코더 자동 재시도
  */
 import { createFile as createMP4File, DataStream, Endianness } from 'mp4box';
-import { Muxer, ArrayBufferTarget } from 'mp4-muxer';
+import { Muxer, ArrayBufferTarget, FileSystemWritableFileStreamTarget } from 'mp4-muxer';
 import { feedMp4MoovToBox } from './mp4MoovLoader.js';
+import { drawContain } from './faceEngine.js';
 
 const DEFAULT_FPS = 30;
 
@@ -163,17 +164,24 @@ async function parseMp4FileIndex(file) {
 }
 
 /**
- * 캔버스에 비율을 유지하며(contain/letterbox) 소스 프레임 그리기
+ * 첫 번째 컷 기준으로 출력 해상도(짝수 보장) 계산 — 프리뷰/내보내기 종횡비 통일용
  */
-function drawContain(ctx, source, srcW, srcH, dstW, dstH) {
-  ctx.fillStyle = '#000000';
-  ctx.fillRect(0, 0, dstW, dstH);
-  const scale = Math.min(dstW / srcW, dstH / srcH);
-  const w = Math.round(srcW * scale);
-  const h = Math.round(srcH * scale);
-  const x = Math.round((dstW - w) / 2);
-  const y = Math.round((dstH - h) / 2);
-  ctx.drawImage(source, x, y, w, h);
+export function computeOutputDimensions(videos, cuts, resolution = '1080p') {
+  const firstVideo = (cuts?.length ? videos?.[cuts[0].fileIndex] : null) || videos?.[0];
+  let outW = firstVideo?.width || 1920;
+  let outH = firstVideo?.height || 1080;
+  if (resolution === '1080p') {
+    const ratio = outW / outH;
+    outH = 1080;
+    outW = Math.round(outH * ratio);
+  } else if (resolution === '720p') {
+    const ratio = outW / outH;
+    outH = 720;
+    outW = Math.round(outH * ratio);
+  }
+  outW = outW % 2 === 0 ? outW : outW + 1;
+  outH = outH % 2 === 0 ? outH : outH + 1;
+  return { width: outW, height: outH };
 }
 
 /**
@@ -280,7 +288,7 @@ async function processVideoCutFast({
         );
 
         if (faceReplaceEnabled && faceEngine?.ready) {
-          faceEngine.overlayFacesOnCanvas(ctx, characterImg, faceScale, faceHoldMs);
+          faceEngine.overlayFacesOnCanvas(ctx, characterImg, faceScale, faceHoldMs, relUs / 1000);
         }
 
         while (videoEncoder.encodeQueueSize > 12) {
@@ -941,7 +949,13 @@ async function processVideoCutFallback({
       );
 
       if (faceReplaceEnabled && faceEngine?.ready) {
-        faceEngine.overlayFacesOnCanvas(ctx, characterImg, faceScale, faceHoldMs);
+        faceEngine.overlayFacesOnCanvas(
+          ctx,
+          characterImg,
+          faceScale,
+          faceHoldMs,
+          (f * frameDurationUs) / 1000
+        );
       }
 
       while (videoEncoder.encodeQueueSize > 12) {
@@ -1002,7 +1016,7 @@ async function selectVideoEncoderConfig(outW, outH, hardwareAcceleration, fps, q
       : ['avc1.420028', 'avc1.4d0028', 'avc1.640028', 'avc1.42001f'];
 
   const avcBitrate =
-    qualityPreset === 'h264-std'
+    qualityPreset === 'h264-std' || qualityPreset === 'h264-compat'
       ? is1080Plus
         ? 6_000_000
         : 3_500_000
@@ -1048,6 +1062,7 @@ async function runExportPass({
   totalExpectedAudioSamples,
   hardwareAcceleration,
   forceFallbackVideo,
+  fileHandle = null,
   faceEngine,
   faceReplaceEnabled,
   characterImg,
@@ -1068,7 +1083,16 @@ async function runExportPass({
   }
   const frameDurationUs = Math.round(1_000_000 / fps);
 
-  const target = new ArrayBufferTarget();
+  let writableStream = null;
+  let streamClosed = false;
+  let target;
+  if (fileHandle) {
+    writableStream = await fileHandle.createWritable();
+    target = new FileSystemWritableFileStreamTarget(writableStream);
+  } else {
+    target = new ArrayBufferTarget();
+  }
+
   const muxer = new Muxer({
     target,
     video: {
@@ -1083,8 +1107,14 @@ async function runExportPass({
           sampleRate: audioSampleRate,
         }
       : undefined,
-    fastStart: 'in-memory',
+    fastStart: fileHandle ? false : 'in-memory',
     firstTimestampBehavior: 'offset',
+  });
+
+  // 파일별 마지막 컷 인덱스 (폴백 오디오 버퍼 즉시 해제용)
+  const lastCutIndexByFile = new Map();
+  cuts.forEach((c, idx) => {
+    lastCutIndexByFile.set(c.fileIndex, idx);
   });
 
   let encodeError = null;
@@ -1274,6 +1304,11 @@ async function runExportPass({
             signal,
           });
         }
+
+        // 해당 파일의 마지막 컷 처리 직후 폴백 오디오 PCM 버퍼 즉시 해제 (메모리 절감)
+        if (lastCutIndexByFile.get(cut.fileIndex) === i) {
+          fallbackAudioMap.delete(cut.fileIndex);
+        }
       }
 
       totalEncodedFrames += cutResult.encodedCount;
@@ -1300,10 +1335,26 @@ async function runExportPass({
     }
 
     muxer.finalize();
+    if (writableStream) {
+      await writableStream.close();
+      streamClosed = true;
+      let sizeText = '';
+      try {
+        const savedFile = await fileHandle.getFile();
+        sizeText = ` (${(savedFile.size / (1024 * 1024)).toFixed(1)} MB)`;
+      } catch {
+        // ignore
+      }
+      onProgress?.({ percent: 100, message: `디스크 저장 완료!${sizeText}` });
+      return { blob: null, savedToDisk: true, fileName: fileHandle.name };
+    }
     const blob = new Blob([target.buffer], { type: 'video/mp4' });
     onProgress?.({ percent: 100, message: `완료! (${(blob.size / (1024 * 1024)).toFixed(1)} MB)` });
-    return blob;
+    return { blob, savedToDisk: false };
   } finally {
+    if (writableStream && !streamClosed) {
+      await writableStream.abort().catch(() => {});
+    }
     try {
       videoEncoder.close();
     } catch {
@@ -1326,6 +1377,7 @@ export async function exportCutsToMp4({
   resolution = '1080p',
   fps = DEFAULT_FPS,
   qualityPreset = 'h264-high',
+  fileHandle = null,
   faceEngine,
   faceReplaceEnabled,
   characterImg,
@@ -1345,20 +1397,7 @@ export async function exportCutsToMp4({
   }
 
   // 출력 해상도 결정 (짝수 보장)
-  const firstVideo = videos[cuts[0].fileIndex] || videos[0];
-  let outW = firstVideo?.width || 1920;
-  let outH = firstVideo?.height || 1080;
-  if (resolution === '1080p') {
-    const ratio = outW / outH;
-    outH = 1080;
-    outW = Math.round(outH * ratio);
-  } else if (resolution === '720p') {
-    const ratio = outW / outH;
-    outH = 720;
-    outW = Math.round(outH * ratio);
-  }
-  outW = outW % 2 === 0 ? outW : outW + 1;
-  outH = outH % 2 === 0 ? outH : outH + 1;
+  const { width: outW, height: outH } = computeOutputDimensions(videos, cuts, resolution);
 
   onProgress?.({ percent: 2, message: 'MP4 트랙 인덱스 분석 중...' });
 
@@ -1380,8 +1419,8 @@ export async function exportCutsToMp4({
         audioChannels = Math.min(2, parsed.audio.config.numberOfChannels || 2);
       }
     }
-    // mp4box에서 오디오를 못 읽은 파일은 WebAudio 폴백으로 미리 추출 시도
-    if (!parsed?.audio) {
+    // 오디오 존재 여부 확인이 아직 필요할 때만 폴백 버퍼를 선제 추출 (나머지는 컷 처리 시 지연 로드 후 즉시 해제)
+    if (!parsed?.audio && !hasAnyAudio && !bgmFile) {
       onProgress?.({
         percent: 3,
         message: `본 영상 오디오 호환 추출 중 (${videos[idx].file.name})...`,
@@ -1443,6 +1482,7 @@ export async function exportCutsToMp4({
     originalVolume,
     bgmVolume,
     totalExpectedAudioSamples,
+    fileHandle,
     faceEngine,
     faceReplaceEnabled,
     characterImg,
@@ -1454,23 +1494,27 @@ export async function exportCutsToMp4({
 
   // 1차: 선택한 코덱·GPU 하드웨어 가속 우선 시도 → 실패 시 호환 H.264 소프트웨어 인코더로 자동 재시도
   try {
-    return await runExportPass({
-      ...baseParams,
-      hardwareAcceleration: 'prefer-hardware',
-      forceFallbackVideo: false,
-    });
-  } catch (err) {
-    if (err.name === 'AbortError') throw err;
-    console.warn('1차 인코딩 실패, 호환 H.264 소프트웨어 인코더로 자동 재시도:', err);
-    onProgress?.({
-      percent: 5,
-      message: '코덱 호환성 문제 감지 — H.264 안전 모드로 자동 재시도 중...',
-    });
-    return await runExportPass({
-      ...baseParams,
-      qualityPreset: 'h264-compat',
-      hardwareAcceleration: 'prefer-software',
-      forceFallbackVideo: false,
-    });
+    try {
+      return await runExportPass({
+        ...baseParams,
+        hardwareAcceleration: 'prefer-hardware',
+        forceFallbackVideo: false,
+      });
+    } catch (err) {
+      if (err.name === 'AbortError') throw err;
+      console.warn('1차 인코딩 실패, 호환 H.264 소프트웨어 인코더로 자동 재시도:', err);
+      onProgress?.({
+        percent: 5,
+        message: '코덱 호환성 문제 감지 — H.264 안전 모드로 자동 재시도 중...',
+      });
+      return await runExportPass({
+        ...baseParams,
+        qualityPreset: 'h264-compat',
+        hardwareAcceleration: 'prefer-software',
+        forceFallbackVideo: false,
+      });
+    }
+  } finally {
+    fallbackAudioMap.clear();
   }
 }
