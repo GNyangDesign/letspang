@@ -716,13 +716,13 @@ function getCutBadge(probe) {
 export async function generateAutoCuts(videoItems, options) {
   const {
     targetMinutes,
-    rhythmPreset = 'natural',
+    rhythmPreset = 'bourne',
     enableMotionWeight = true,
     enableSilenceSnap = true,
     onProgress,
   } = options;
 
-  const preset = RHYTHM_PRESETS[rhythmPreset] || RHYTHM_PRESETS.natural;
+  const preset = RHYTHM_PRESETS[rhythmPreset] || RHYTHM_PRESETS.bourne;
   const totalSourceDuration = videoItems.reduce((acc, v) => acc + v.duration, 0);
   if (totalSourceDuration <= 0) return [];
 
