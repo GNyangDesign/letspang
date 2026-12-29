@@ -9,7 +9,7 @@ export const RHYTHM_PRESETS = {
   fast: { label: '빠른 호흡 (3~6초)', min: 3, max: 6, avg: 4.5 },
   natural: { label: '자연스러운 호흡 (4~9초)', min: 4, max: 9, avg: 6.2 },
   relaxed: { label: '여유로운 호흡 (6~12초)', min: 6, max: 12, avg: 8.5 },
-  bourne: { label: '제이슨 본 스타일 (변칙 랜덤)', min: 1.8, max: 10.5, avg: 4.6, isBourne: true },
+  bourne: { label: '제이슨 본 스타일 (1.2~6초 변칙)', min: 1.2, max: 6.0, avg: 2.9, isBourne: true },
 };
 
 /**
@@ -679,11 +679,11 @@ function generateBourneWaves(numCuts) {
     }
 
     let val;
-    if (mode === 'burst') val = Math.random() * 0.18;
-    else if (mode === 'long') val = 0.68 + Math.random() * 0.32;
-    else val = 0.3 + Math.random() * 0.25;
+    if (mode === 'burst') val = Math.random() * 0.17;
+    else if (mode === 'long') val = 0.69 + Math.random() * 0.31;
+    else val = 0.29 + Math.random() * 0.25;
 
-    waves.push(val);
+    waves.push({ val, mode });
     remaining--;
   }
   return waves;
@@ -861,11 +861,14 @@ export async function generateAutoCuts(videoItems, options) {
   // 5) 가변 호흡 길이 배분 (제이슨 본 변칙 랜덤 / 일반 프리셋) + 목표 길이 정규화
   const bourneWaves = preset.isBourne ? generateBourneWaves(numCuts) : null;
   const rawLengths = selectedProbes.map((p, i) => {
-    const wave = bourneWaves ? bourneWaves[i] : RHYTHM_WAVE[i % RHYTHM_WAVE.length];
+    const waveObj = bourneWaves ? bourneWaves[i] : null;
+    const wave = waveObj ? waveObj.val : RHYTHM_WAVE[i % RHYTHM_WAVE.length];
     const qualityBoost = p.finalScore;
     const weight = enableMotionWeight
       ? preset.isBourne
-        ? wave * 0.65 + qualityBoost * 0.35
+        ? waveObj.mode === 'burst'
+          ? wave * 0.85 + qualityBoost * 0.15
+          : wave * 0.65 + qualityBoost * 0.35
         : qualityBoost * 0.65 + wave * 0.35
       : wave;
     return preset.min + weight * (preset.max - preset.min);
@@ -873,9 +876,10 @@ export async function generateAutoCuts(videoItems, options) {
 
   const rawSum = rawLengths.reduce((a, b) => a + b, 0);
   const scale = targetTotalSec / rawSum;
-  const minFloor = Math.max(1.8, preset.min * 0.8);
+  const minFloor = preset.isBourne ? preset.min : Math.max(1.8, preset.min * 0.8);
+  const maxCap = preset.isBourne ? preset.max : preset.max * 1.15;
   const targetLengths = rawLengths.map((len) =>
-    Math.max(minFloor, Math.min(preset.max * 1.15, len * scale))
+    Math.max(minFloor, Math.min(maxCap, len * scale))
   );
 
   // 6) 최종 컷 구간 산출 + 경계 말 끊김 회피(무음 스냅)
@@ -898,22 +902,28 @@ export async function generateAutoCuts(videoItems, options) {
       let snappedStart = null;
       let snappedEnd = null;
 
+      const isBurst = Boolean(bourneWaves && bourneWaves[i]?.mode === 'burst');
+      const snapRadius = isBurst ? 0.6 : 1.6;
+
       const scanner = mp4Scanners.get(p.fileIndex);
       if (scanner) {
-        snappedStart = await scanner.findQuietestPoint(localStart, 1.6);
-        snappedEnd = await scanner.findQuietestPoint(localEnd, 1.6);
+        snappedStart = await scanner.findQuietestPoint(localStart, snapRadius);
+        snappedEnd = await scanner.findQuietestPoint(localEnd, snapRadius);
       } else {
         const audioBuf = fallbackBuffers.get(p.fileIndex);
         if (audioBuf) {
-          snappedStart = findQuietestPointFromBuffer(audioBuf, localStart, 1.6);
-          snappedEnd = findQuietestPointFromBuffer(audioBuf, localEnd, 1.6);
+          snappedStart = findQuietestPointFromBuffer(audioBuf, localStart, snapRadius);
+          snappedEnd = findQuietestPointFromBuffer(audioBuf, localEnd, snapRadius);
         }
       }
 
+      const minSnapLen = preset.isBourne ? preset.min : Math.max(1.8, preset.min * 0.65);
+      const maxSnapLen = preset.isBourne ? preset.max : Infinity;
       if (
         snappedStart !== null &&
         snappedEnd !== null &&
-        snappedEnd - snappedStart >= Math.max(1.8, preset.min * 0.65)
+        snappedEnd - snappedStart >= minSnapLen &&
+        snappedEnd - snappedStart <= maxSnapLen
       ) {
         localStart = Math.max(0, snappedStart);
         localEnd = Math.min(p.fileDuration, snappedEnd);
