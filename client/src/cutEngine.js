@@ -13,9 +13,113 @@ export const RHYTHM_PRESETS = {
 };
 
 /**
- * 로컬 영상 파일의 메타데이터(길이, 해상도)만 가볍게 추출 (OOM 방지)
+ * 파일명 내 촬영/생성 시각 파싱 (예: DJI_20261228165051_0004_D.MP4, 2026-12-28_16-50-51.mp4)
+ */
+function parseFilenameTimestampMs(fileName) {
+  if (!fileName) return null;
+
+  let y, mo, d, h, mi, s;
+  const compact = fileName.match(
+    /(?:^|[^\d])(20\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])[_-]?([01]\d|2[0-3])([0-5]\d)([0-5]\d)(?:[^\d]|$)/
+  );
+  if (compact) {
+    [, y, mo, d, h, mi, s] = compact.map(Number);
+  } else {
+    const separated = fileName.match(
+      /(?:^|[^\d])(20\d{2})[-_./](0[1-9]|1[0-2])[-_./](0[1-9]|[12]\d|3[01])[\sT_-]+([01]\d|2[0-3])[-_.:]([0-5]\d)(?:[-_.:]([0-5]\d))?(?:[^\d]|$)/
+    );
+    if (!separated) return null;
+    y = Number(separated[1]);
+    mo = Number(separated[2]);
+    d = Number(separated[3]);
+    h = Number(separated[4]);
+    mi = Number(separated[5]);
+    s = separated[6] ? Number(separated[6]) : 0;
+  }
+
+  const dt = new Date(y, mo - 1, d, h, mi, s);
+  if (
+    dt.getFullYear() !== y ||
+    dt.getMonth() !== mo - 1 ||
+    dt.getDate() !== d ||
+    dt.getHours() !== h ||
+    dt.getMinutes() !== mi ||
+    dt.getSeconds() !== s
+  ) {
+    return null;
+  }
+  return dt.getTime();
+}
+
+/**
+ * MP4/MOV 헤더(mvhd.creation_time)에서 실제 생성 시각 추출 (mdat 본문 스킵)
+ */
+async function extractMp4CreationTimeMs(file) {
+  if (!file?.name?.toLowerCase().match(/\.(mp4|mov|m4v)$/)) return null;
+
+  const mp4 = createMP4File();
+  mp4.allowInvalidBoxTypes = true;
+  let readyInfo = null;
+  mp4.onReady = (info) => {
+    readyInfo = info;
+  };
+  mp4.onError = () => {};
+
+  try {
+    await feedMp4MoovToBox(file, mp4);
+    const created = readyInfo?.created;
+    if (!(created instanceof Date)) return null;
+    const ms = created.getTime();
+    if (!Number.isFinite(ms)) return null;
+    const yr = created.getUTCFullYear();
+    if (yr < 2000 || yr > 2100) return null;
+    return ms;
+  } catch {
+    return null;
+  }
+}
+
+async function detectVideoCreatedAtMs(file) {
+  const fromName = parseFilenameTimestampMs(file.name);
+  if (fromName !== null) return { createdAtMs: fromName, createdSource: 'filename' };
+
+  const fromMp4 = await extractMp4CreationTimeMs(file);
+  if (fromMp4 !== null) return { createdAtMs: fromMp4, createdSource: 'mp4' };
+
+  return {
+    createdAtMs: Number.isFinite(file.lastModified) ? file.lastModified : 0,
+    createdSource: 'file',
+  };
+}
+
+export function sortVideoItemsByCreated(videos) {
+  return [...videos].sort((a, b) => {
+    const diff = (a.createdAtMs || 0) - (b.createdAtMs || 0);
+    if (diff !== 0) return diff;
+    return (a.file?.name || '').localeCompare(b.file?.name || '', undefined, {
+      numeric: true,
+      sensitivity: 'base',
+    });
+  });
+}
+
+export function formatShortDateTime(ms) {
+  if (!Number.isFinite(ms) || ms <= 0) return '';
+  const dt = new Date(ms);
+  const yr = dt.getFullYear();
+  if (yr < 2000 || yr > 2100) return '';
+  const mo = String(dt.getMonth() + 1).padStart(2, '0');
+  const d = String(dt.getDate()).padStart(2, '0');
+  const h = String(dt.getHours()).padStart(2, '0');
+  const mi = String(dt.getMinutes()).padStart(2, '0');
+  return `${mo}/${d} ${h}:${mi}`;
+}
+
+/**
+ * 로컬 영상 파일의 메타데이터(길이, 해상도, 생성 시각)만 가볍게 추출 (OOM 방지)
  */
 export function loadVideoMetadata(file) {
+  const createdPromise = detectVideoCreatedAtMs(file);
   return new Promise((resolve, reject) => {
     const url = URL.createObjectURL(file);
     const video = document.createElement('video');
@@ -23,13 +127,14 @@ export function loadVideoMetadata(file) {
     video.muted = true;
     video.src = url;
 
-    video.onloadedmetadata = () => {
+    video.onloadedmetadata = async () => {
       const duration = Number.isFinite(video.duration) ? video.duration : 0;
       const width = video.videoWidth || 1920;
       const height = video.videoHeight || 1080;
       video.removeAttribute('src');
       video.load();
-      resolve({ file, url, duration, width, height });
+      const { createdAtMs, createdSource } = await createdPromise;
+      resolve({ file, url, duration, width, height, createdAtMs, createdSource });
     };
 
     video.onerror = () => {

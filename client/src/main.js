@@ -1,4 +1,10 @@
-import { loadVideoMetadata, generateAutoCuts, formatTime } from './cutEngine.js';
+import {
+  loadVideoMetadata,
+  generateAutoCuts,
+  formatTime,
+  sortVideoItemsByCreated,
+  formatShortDateTime,
+} from './cutEngine.js';
 import { FacePrivacyEngine, drawContain } from './faceEngine.js';
 import { exportCutsToMp4, computeOutputDimensions } from './exportEngine.js';
 
@@ -118,7 +124,8 @@ async function handleFiles(fileList) {
     return;
   }
 
-  analyzeStatus.textContent = '영상 메타데이터 읽는 중...';
+  analyzeStatus.textContent = '영상 메타데이터 및 생성 시각 분석 중...';
+  const prevVideos = [...state.videos];
   let loadedCount = 0;
   for (const file of files) {
     try {
@@ -129,10 +136,21 @@ async function handleFiles(fileList) {
       console.error(err);
     }
   }
+  if (loadedCount > 0) {
+    state.videos = sortVideoItemsByCreated(state.videos);
+    if (state.cuts.length > 0) {
+      for (const cut of state.cuts) {
+        const oldItem = prevVideos[cut.fileIndex];
+        const nextIdx = oldItem ? state.videos.indexOf(oldItem) : -1;
+        if (nextIdx >= 0) cut.fileIndex = nextIdx;
+      }
+      renderCuts();
+    }
+  }
   renderFileList();
   analyzeStatus.textContent =
     loadedCount > 0
-      ? '자동 컷 계산 준비 완료'
+      ? `자동 컷 계산 준비 완료 (생성 시각 순 정렬 · 총 ${state.videos.length}개)`
       : '영상 메타데이터를 읽지 못했습니다. 코덱(H.264/MP4)을 확인해 주세요.';
 }
 
@@ -229,7 +247,10 @@ function renderFileList() {
 
     const durSpan = document.createElement('span');
     durSpan.className = 'file-dur';
-    durSpan.textContent = `${formatTime(v.duration)} · ${v.width}x${v.height}`;
+    const dateStr = formatShortDateTime(v.createdAtMs);
+    durSpan.textContent = dateStr
+      ? `${dateStr} · ${formatTime(v.duration)} · ${v.width}x${v.height}`
+      : `${formatTime(v.duration)} · ${v.width}x${v.height}`;
 
     metaDiv.append(nameSpan, durSpan);
 
@@ -670,7 +691,13 @@ function renderCuts() {
     editBar.append(trimGroup, orderGroup);
 
     card.append(topRow, timeDiv, fileDiv, editBar);
-    card.addEventListener('click', () => selectCut(idx, true));
+    card.addEventListener('click', () => {
+      if (idx === state.activeCutIndex) {
+        togglePlayPauseCurrentCut();
+      } else {
+        selectCut(idx, true);
+      }
+    });
     cutList.appendChild(card);
   });
 }
@@ -684,6 +711,78 @@ function updateActiveCutUI() {
   });
 }
 
+function scrollActiveCutIntoView() {
+  if (state.activeCutIndex < 0) return;
+
+  const activeCard = cutList.querySelector(`.cut-item[data-idx="${state.activeCutIndex}"]`);
+  if (activeCard) {
+    const listRect = cutList.getBoundingClientRect();
+    const cardRect = activeCard.getBoundingClientRect();
+    if (cardRect.top < listRect.top || cardRect.bottom > listRect.bottom) {
+      const targetTop =
+        cutList.scrollTop +
+        (cardRect.top - listRect.top) -
+        (cutList.clientHeight - cardRect.height) / 2;
+      cutList.scrollTo({ top: Math.max(0, targetTop), behavior: 'smooth' });
+    }
+  }
+
+  const activeSeg = timelineBar.querySelector(`.timeline-seg[data-idx="${state.activeCutIndex}"]`);
+  if (activeSeg) {
+    const barRect = timelineBar.getBoundingClientRect();
+    const segRect = activeSeg.getBoundingClientRect();
+    if (segRect.left < barRect.left || segRect.right > barRect.right) {
+      const targetLeft =
+        timelineBar.scrollLeft +
+        (segRect.left - barRect.left) -
+        (timelineBar.clientWidth - segRect.width) / 2;
+      timelineBar.scrollTo({ left: Math.max(0, targetLeft), behavior: 'smooth' });
+    }
+  }
+}
+
+function togglePlayPauseCurrentCut() {
+  if (state.cuts.length === 0 || exportAbortController) return;
+  if (state.activeCutIndex < 0) {
+    selectCut(0, true);
+    return;
+  }
+
+  const cut = state.cuts[state.activeCutIndex];
+  if (!cut) return;
+
+  if (!sourceVideo.paused) {
+    sourceVideo.pause();
+    bgmAudio.pause();
+    bgmAudio.volume = state.bgmVolume;
+    return;
+  }
+
+  if (sourceVideo.src !== cut.url) {
+    selectCut(state.activeCutIndex, true);
+    return;
+  }
+
+  if (sourceVideo.currentTime < cut.start || sourceVideo.currentTime >= cut.end - 0.05) {
+    sourceVideo.currentTime = cut.start;
+  }
+
+  sourceVideo.volume = state.originalVolume;
+  sourceVideo.muted = muteCheck.checked;
+  sourceVideo.play().catch(() => {});
+
+  if (state.bgmUrl) {
+    bgmAudio.volume = state.bgmVolume;
+    bgmAudio.muted = muteCheck.checked;
+    if (bgmAudio.duration && Number.isFinite(bgmAudio.duration)) {
+      const relCur = Math.max(0, sourceVideo.currentTime - cut.start);
+      const timelineSec = getCutTimelineOffset(state.activeCutIndex) + relCur;
+      bgmAudio.currentTime = timelineSec % bgmAudio.duration;
+    }
+    bgmAudio.play().catch(() => {});
+  }
+}
+
 function selectCut(index, autoPlay = false, { forceBgmSync = true } = {}) {
   const cut = state.cuts[index];
   if (!cut) return;
@@ -691,6 +790,7 @@ function selectCut(index, autoPlay = false, { forceBgmSync = true } = {}) {
   faceEngine.resetTracking();
   state.activeCutIndex = index;
   updateActiveCutUI();
+  scrollActiveCutIntoView();
   currentCutLabel.textContent = `컷 #${cut.id} / ${state.cuts.length} · ${cut.fileName}`;
   syncPreviewCanvasSize();
 
@@ -723,6 +823,8 @@ function selectCut(index, autoPlay = false, { forceBgmSync = true } = {}) {
     seekAndMaybePlay();
   }
 }
+
+previewCanvas.addEventListener('click', togglePlayPauseCurrentCut);
 
 playCutBtn.addEventListener('click', () => {
   state.playAllMode = false;
