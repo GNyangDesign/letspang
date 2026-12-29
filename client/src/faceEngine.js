@@ -66,6 +66,7 @@ export class FacePrivacyEngine {
     this.loading = false;
     this.lastVideoTime = -1;
     this.lastTileScan = null;
+    this.lastMinConfidence = null;
     this.lastExportFrameTimeMs = null;
     this.trackedFaces = [];
 
@@ -127,7 +128,7 @@ export class FacePrivacyEngine {
               delegate: c.delegate,
             },
             runningMode: 'IMAGE',
-            minDetectionConfidence: 0.35,
+            minDetectionConfidence: 0.4,
             minSuppressionThreshold: 0.3,
           });
           this.ready = true;
@@ -156,6 +157,7 @@ export class FacePrivacyEngine {
     this.lastVideoTime = -1;
     this.lastExportFrameTimeMs = null;
     this.lastTileScan = null;
+    this.lastMinConfidence = null;
   }
 
   /**
@@ -165,25 +167,73 @@ export class FacePrivacyEngine {
     this.lastVideoTime = -1;
   }
 
-  _collectMappedBoxes(result, scaleX, scaleY, offsetX, offsetY, outBoxes) {
+  /**
+   * 바운딩 박스 종횡비 + 6개 얼굴 키포인트(양눈·코·입) 기하 배치 검증
+   */
+  _isValidFaceGeometry(bb, keypoints, inputW, inputH) {
+    const ratio = bb.width / Math.max(1, bb.height);
+    if (ratio < 0.6 || ratio > 1.6) return false;
+
+    if (!keypoints || keypoints.length < 4) return true;
+    const re = keypoints[0];
+    const le = keypoints[1];
+    const nose = keypoints[2];
+    const mouth = keypoints[3];
+    if (!re || !le || !nose || !mouth) return true;
+
+    const bw = Math.max(1, bb.width);
+    const bh = Math.max(1, bb.height);
+    for (const kp of [re, le, nose, mouth]) {
+      const rx = (kp.x * inputW - bb.originX) / bw;
+      const ry = (kp.y * inputH - bb.originY) / bh;
+      if (rx < -0.25 || rx > 1.25 || ry < -0.25 || ry > 1.25) return false;
+    }
+
+    const eyeDist = Math.hypot((le.x - re.x) * inputW, (le.y - re.y) * inputH) / bw;
+    if (eyeDist < 0.1 || eyeDist > 0.88) return false;
+
+    const eyeMidY = ((re.y + le.y) / 2) * inputH;
+    const noseY = nose.y * inputH;
+    const mouthY = mouth.y * inputH;
+
+    if (mouthY - eyeMidY < bh * 0.08) return false;
+    if (noseY < eyeMidY - bh * 0.15 || noseY > mouthY + bh * 0.15) return false;
+
+    return true;
+  }
+
+  _collectMappedBoxes(
+    result,
+    inputW,
+    inputH,
+    scaleX,
+    scaleY,
+    offsetX,
+    offsetY,
+    outBoxes,
+    filterOpts = {}
+  ) {
     const detections = result?.detections;
     if (!detections || detections.length === 0) return;
+
+    const { minScore = 0.55, minFacePx = 18, maxFacePx = Infinity } = filterOpts;
 
     for (const det of detections) {
       const bb = det.boundingBox;
       if (!bb) continue;
+
+      const score = det.categories?.[0]?.score ?? 0.5;
+      if (score < minScore) continue;
+
+      if (!this._isValidFaceGeometry(bb, det.keypoints, inputW, inputH)) continue;
 
       const x1 = offsetX + bb.originX * scaleX;
       const y1 = offsetY + bb.originY * scaleY;
       const w = bb.width * scaleX;
       const h = bb.height * scaleY;
 
-      // 극단적인 크기·종횡비 오탐 필터링
-      if (w < 10 || h < 10) continue;
-      const ratio = w / h;
-      if (ratio < 0.45 || ratio > 2.2) continue;
+      if (Math.min(w, h) < minFacePx || Math.max(w, h) > maxFacePx) continue;
 
-      const score = det.categories?.[0]?.score ?? 0.5;
       outBoxes.push({ x1, y1, x2: x1 + w, y2: y1 + h, score });
     }
   }
@@ -196,29 +246,44 @@ export class FacePrivacyEngine {
    * - sourceRegion: 타일 크롭 대상 영역({ sx, sy, sw, sh })
    * - isFullCanvasCoord: source가 이미 dstRect를 포함하는 출력 캔버스인지 여부
    */
-  _detectOnSource(source, srcW, srcH, dstRect, tileScan, sourceRegion, isFullCanvasCoord) {
+  _detectOnSource(
+    source,
+    srcW,
+    srcH,
+    dstRect,
+    tileScan,
+    sourceRegion,
+    isFullCanvasCoord,
+    minConfidence = 0.55
+  ) {
     const rawBoxes = [];
+    const shortSide = Math.min(dstRect.width, dstRect.height);
+    const minFacePx = Math.max(18, shortSide * 0.028);
 
     // 1) 전체 프레임 검출
     try {
       const fullResult = this.detector.detect(source);
+      const fullFilter = { minScore: minConfidence, minFacePx };
       if (isFullCanvasCoord) {
-        this._collectMappedBoxes(fullResult, 1, 1, 0, 0, rawBoxes);
+        this._collectMappedBoxes(fullResult, srcW, srcH, 1, 1, 0, 0, rawBoxes, fullFilter);
       } else {
         this._collectMappedBoxes(
           fullResult,
+          srcW,
+          srcH,
           dstRect.width / Math.max(1, srcW),
           dstRect.height / Math.max(1, srcH),
           dstRect.x,
           dstRect.y,
-          rawBoxes
+          rawBoxes,
+          fullFilter
         );
       }
     } catch (err) {
       console.warn('전체 프레임 얼굴 검출 오류:', err);
     }
 
-    // 2) 원거리·광각 대응: 겹침 있는 2분할 타일 확대 재검출
+    // 2) 원거리·광각 대응: 겹침 있는 2분할 타일 확대 재검출 (작은 얼굴만 엄격 임계값으로 보완)
     const { sx, sy, sw, sh } = sourceRegion;
     if (tileScan && sw >= 32 && sh >= 32) {
       const aspect = sw / sh;
@@ -235,6 +300,11 @@ export class FacePrivacyEngine {
       }
 
       const maxTileDim = 384;
+      const tileFilter = {
+        minScore: Math.min(0.85, minConfidence + 0.08),
+        minFacePx,
+        maxFacePx: shortSide * 0.28,
+      };
       for (const t of tiles) {
         const tileScale = Math.min(1, maxTileDim / Math.max(t.tw, t.th));
         const cw = Math.max(64, Math.round(t.tw * tileScale));
@@ -257,7 +327,17 @@ export class FacePrivacyEngine {
           const mapScaleY = (t.th / ch) * dstScaleY;
           const mapOffX = dstRect.x + (t.tx - sx) * dstScaleX;
           const mapOffY = dstRect.y + (t.ty - sy) * dstScaleY;
-          this._collectMappedBoxes(tileResult, mapScaleX, mapScaleY, mapOffX, mapOffY, rawBoxes);
+          this._collectMappedBoxes(
+            tileResult,
+            cw,
+            ch,
+            mapScaleX,
+            mapScaleY,
+            mapOffX,
+            mapOffY,
+            rawBoxes,
+            tileFilter
+          );
         } catch (err) {
           console.warn('타일 얼굴 검출 오류:', err);
         }
@@ -280,20 +360,11 @@ export class FacePrivacyEngine {
   }
 
   /**
-   * 시간축 스무딩(EMA) + 인식 끊김 시 holdMs 동안 유지(Hold-over)
+   * 시간축 스무딩(EMA) + 트랙 확정 히스테리시스(1~2프레임 오탐 차단) + 확정 트랙 holdMs 유지
    */
   _updateTrackedFaces(detections, nowMs, holdMs) {
-    if (holdMs <= 0) {
-      this.trackedFaces = detections.map((d) => ({
-        ...d,
-        vx: 0,
-        vy: 0,
-        lastSeenMs: nowMs,
-        lastUpdateMs: nowMs,
-      }));
-      return this.trackedFaces;
-    }
-
+    const HIGH_CONF_IMMEDIATE = 0.72;
+    const CONFIRM_HITS = 3;
     const matchedTracks = new Set();
     const alpha = 0.65;
 
@@ -322,6 +393,9 @@ export class FacePrivacyEngine {
         tr.cy = tr.cy * (1 - alpha) + det.cy * alpha;
         tr.baseW = tr.baseW * (1 - alpha) + det.baseW * alpha;
         tr.baseH = tr.baseH * (1 - alpha) + det.baseH * alpha;
+        tr.score = det.score;
+        tr.hits = (tr.hits || 1) + 1;
+        tr.confirmed = tr.confirmed || det.score >= HIGH_CONF_IMMEDIATE || tr.hits >= CONFIRM_HITS;
         tr.lastSeenMs = nowMs;
         tr.lastUpdateMs = nowMs;
       } else {
@@ -329,6 +403,8 @@ export class FacePrivacyEngine {
           ...det,
           vx: 0,
           vy: 0,
+          hits: 1,
+          confirmed: det.score >= HIGH_CONF_IMMEDIATE,
           lastSeenMs: nowMs,
           lastUpdateMs: nowMs,
         });
@@ -339,14 +415,17 @@ export class FacePrivacyEngine {
     const nextTracks = [];
     for (let t = 0; t < this.trackedFaces.length; t++) {
       const tr = this.trackedFaces[t];
+      if (matchedTracks.has(t)) {
+        nextTracks.push(tr);
+        continue;
+      }
+      // 미확정 오탐 후보는 즉시 폐기하고, 확정 트랙에만 holdMs 유지 적용
       const elapsed = nowMs - tr.lastSeenMs;
-      if (elapsed <= holdMs) {
-        if (!matchedTracks.has(t)) {
-          const dt = Math.min(40, nowMs - tr.lastUpdateMs);
-          tr.cx += tr.vx * dt * 0.6;
-          tr.cy += tr.vy * dt * 0.6;
-          tr.lastUpdateMs = nowMs;
-        }
+      if (tr.confirmed && holdMs > 0 && elapsed <= holdMs) {
+        const dt = Math.min(40, nowMs - tr.lastUpdateMs);
+        tr.cx += tr.vx * dt * 0.6;
+        tr.cy += tr.vy * dt * 0.6;
+        tr.lastUpdateMs = nowMs;
         nextTracks.push(tr);
       }
     }
@@ -476,9 +555,15 @@ export class FacePrivacyEngine {
     if (video.readyState < 2) return;
 
     const tileScan = Boolean(options.tileScan);
-    if (video.currentTime !== this.lastVideoTime || this.lastTileScan !== tileScan) {
+    const minConfidence = options.minConfidence ?? 0.55;
+    if (
+      video.currentTime !== this.lastVideoTime ||
+      this.lastTileScan !== tileScan ||
+      this.lastMinConfidence !== minConfidence
+    ) {
       this.lastVideoTime = video.currentTime;
       this.lastTileScan = tileScan;
+      this.lastMinConfidence = minConfidence;
       const detections = this._detectOnSource(
         video,
         vw,
@@ -486,12 +571,16 @@ export class FacePrivacyEngine {
         rect,
         tileScan,
         { sx: 0, sy: 0, sw: vw, sh: vh },
-        false
+        false,
+        minConfidence
       );
       this._updateTrackedFaces(detections, performance.now(), options.holdMs ?? 250);
     }
 
-    this._drawPrivacyEffects(ctx, this.trackedFaces, options);
+    const visibleFaces = video.paused
+      ? this.trackedFaces
+      : this.trackedFaces.filter((f) => f.confirmed);
+    this._drawPrivacyEffects(ctx, visibleFaces, options);
   }
 
   /**
@@ -521,9 +610,11 @@ export class FacePrivacyEngine {
       rect,
       Boolean(options.tileScan),
       { sx: rect.x, sy: rect.y, sw: rect.width, sh: rect.height },
-      true
+      true,
+      options.minConfidence ?? 0.55
     );
     this._updateTrackedFaces(detections, trackNowMs, options.holdMs ?? 250);
-    this._drawPrivacyEffects(ctx, this.trackedFaces, options);
+    const confirmedFaces = this.trackedFaces.filter((f) => f.confirmed);
+    this._drawPrivacyEffects(ctx, confirmedFaces, options);
   }
 }

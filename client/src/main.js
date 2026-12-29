@@ -11,9 +11,10 @@ const state = {
   playAllMode: false,
   faceBlurEnabled: true,
   faceEffect: 'blur',
+  faceMinConfidence: 0.55,
   faceStrength: 12,
   faceScale: 1.3,
-  faceTileScan: true,
+  faceTileScan: false,
   faceHoldMs: 250,
   bgmFile: null,
   bgmUrl: null,
@@ -40,6 +41,7 @@ const analyzeStatus = document.getElementById('analyzeStatus');
 
 const faceBlurCheck = document.getElementById('faceBlurCheck');
 const faceEffectSelect = document.getElementById('faceEffectSelect');
+const faceSensitivitySelect = document.getElementById('faceSensitivitySelect');
 const faceStrengthRange = document.getElementById('faceStrengthRange');
 const faceStrengthVal = document.getElementById('faceStrengthVal');
 const faceScaleRange = document.getElementById('faceScaleRange');
@@ -92,6 +94,7 @@ faceEngine.init((msg) => {
 function getFaceOptions() {
   return {
     effect: state.faceEffect,
+    minConfidence: state.faceMinConfidence,
     strength: state.faceStrength,
     scale: state.faceScale,
     tileScan: state.faceTileScan,
@@ -374,6 +377,11 @@ faceBlurCheck.addEventListener('change', (e) => {
 
 faceEffectSelect.addEventListener('change', (e) => {
   state.faceEffect = e.target.value;
+});
+
+faceSensitivitySelect.addEventListener('change', (e) => {
+  state.faceMinConfidence = Number(e.target.value);
+  faceEngine.invalidateCache();
 });
 
 faceStrengthRange.addEventListener('input', (e) => {

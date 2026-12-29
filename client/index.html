@@ -97,6 +97,14 @@
               </select>
             </div>
             <div class="option-row">
+              <label for="faceSensitivitySelect">검출 민감도</label>
+              <select id="faceSensitivitySelect">
+                <option value="0.65">엄격 (오탐 최소)</option>
+                <option value="0.55" selected>표준 (권장)</option>
+                <option value="0.45">민감 (원거리)</option>
+              </select>
+            </div>
+            <div class="option-row">
               <label for="faceStrengthRange">가림 강도 (<span id="faceStrengthVal">12</span>)</label>
               <input id="faceStrengthRange" type="range" min="4" max="20" step="2" value="12" />
             </div>
@@ -106,8 +114,8 @@
             </div>
             <div class="option-row checkbox-row">
               <label>
-                <input type="checkbox" id="faceTileScanCheck" checked />
-                원거리·광각 분할 정밀 검출 (작은 얼굴 인식 향상)
+                <input type="checkbox" id="faceTileScanCheck" />
+                원거리·광각 분할 정밀 검출 (원거리 인물 많을 때)
               </label>
             </div>
             <div class="option-row">
