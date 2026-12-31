@@ -351,8 +351,14 @@ async function processVideoCutFast({
 
         const outTs = timelineOffsetUs + relUs;
         const globalSec = outTs / 1_000_000;
-        if (titleOptions) {
-          drawTitleOverlay(ctx, globalSec, totalTimelineSec, titleOptions);
+        if (titleOptions || cut.subtitle) {
+          drawTitleOverlay(ctx, globalSec, totalTimelineSec, {
+            ...(titleOptions || {}),
+            cutSubtitle: cut.subtitle || '',
+            cutElapsedSec: relUs / 1_000_000,
+            cutDurationSec: cut.duration / speed,
+            subtitleFade: true,
+          });
         }
         if (logoImg) {
           drawLogoWatermark(ctx, logoImg, { ...logoOptions, aspectMode });
@@ -1069,8 +1075,14 @@ async function processVideoCutFallback({
 
       const outTs = timelineOffsetUs + f * frameDurationUs;
       const globalSec = outTs / 1_000_000;
-      if (titleOptions) {
-        drawTitleOverlay(ctx, globalSec, totalTimelineSec, titleOptions);
+      if (titleOptions || cut.subtitle) {
+        drawTitleOverlay(ctx, globalSec, totalTimelineSec, {
+          ...(titleOptions || {}),
+          cutSubtitle: cut.subtitle || '',
+          cutElapsedSec: (f * frameDurationUs) / 1_000_000,
+          cutDurationSec: effectiveDuration,
+          subtitleFade: true,
+        });
       }
       if (logoImg) {
         drawLogoWatermark(ctx, logoImg, { ...logoOptions, aspectMode });

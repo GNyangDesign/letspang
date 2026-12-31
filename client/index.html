@@ -178,10 +178,6 @@
               </label>
             </div>
             <div class="option-col">
-              <label for="bottomCaptionInput">하단 한 줄 메모 / 부제</label>
-              <input id="bottomCaptionInput" type="text" class="text-input" maxlength="80" placeholder="예: 풀페이스 헬멧을 구해야 하나..." />
-            </div>
-            <div class="option-col">
               <label>채널 로고 워터마크 (자동 저장)</label>
               <div class="logo-row">
                 <img id="logoPreview" class="logo-preview hidden" alt="채널 로고" />
@@ -265,6 +261,11 @@
                 <button type="button" id="exportMp4Btn" class="export-btn" disabled>⬇ MP4 내보내기</button>
                 <button type="button" id="cancelExportBtn" class="cancel-btn hidden">✕ 취소</button>
               </div>
+            </div>
+            <div class="cut-subtitle-bar">
+              <label for="cutSubtitleInput" class="cut-subtitle-label">💬 현재 컷 자막</label>
+              <input id="cutSubtitleInput" type="text" class="text-input" maxlength="80" placeholder="선택된 컷에만 표시할 자막을 입력하세요 (비우면 표시 안 함)" disabled />
+              <button type="button" id="clearCutSubtitleBtn" class="icon-btn hidden" title="현재 컷 자막 지우기">✕</button>
             </div>
             <div id="exportProgressWrap" class="export-progress-wrap hidden">
               <div class="export-progress-bar">

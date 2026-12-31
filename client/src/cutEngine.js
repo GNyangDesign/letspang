@@ -1047,6 +1047,7 @@ export async function generateAutoCuts(videoItems, options) {
       duration: Number((localEnd - localStart).toFixed(2)),
       speed: 1,
       manualBlurs: [],
+      subtitle: '',
       thumbnail: null,
       snapped,
       motionScore: Number(p.finalScore.toFixed(2)),

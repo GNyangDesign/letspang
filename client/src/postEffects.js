@@ -193,20 +193,23 @@ function wrapTextLines(ctx, text, maxWidth, maxLines = 2) {
 }
 
 /**
- * 시작 3초 인트로 타이틀 카드 + 인트로 종료 후 좌측 상단 타이틀 고정 + 하단 한 줄 자막/메모 오버레이
+ * 시작 3초 인트로 타이틀 카드 + 인트로 종료 후 좌측 상단 타이틀 고정 + 컷별 하단 자막 오버레이
  */
 export function drawTitleOverlay(ctx, timelineSec, _totalSec, options = {}) {
   const {
     introTitle = '',
-    bottomCaption = '',
+    cutSubtitle = '',
+    cutElapsedSec = null,
+    cutDurationSec = null,
+    subtitleFade = true,
     introDurationSec = 3.0,
     keepCornerTitle = true,
     aspectMode = '16:9',
   } = options;
 
   const trimmedTitle = (introTitle || '').trim();
-  const trimmedCaption = (bottomCaption || '').trim();
-  if (!trimmedTitle && !trimmedCaption) return;
+  const trimmedSubtitle = (cutSubtitle || '').trim();
+  if (!trimmedTitle && !trimmedSubtitle) return;
 
   const w = ctx.canvas.width;
   const h = ctx.canvas.height;
@@ -303,16 +306,32 @@ export function drawTitleOverlay(ctx, timelineSec, _totalSec, options = {}) {
     ctx.restore();
   }
 
-  // 2) 하단 한 줄 자막/메모
-  if (trimmedCaption) {
+  // 2) 컷별 하단 자막 (선택된 컷에만 표시, 시작/끝 0.15초 페이드)
+  if (trimmedSubtitle) {
+    let subAlpha = 1;
+    if (
+      subtitleFade &&
+      Number.isFinite(cutElapsedSec) &&
+      Number.isFinite(cutDurationSec) &&
+      cutDurationSec > 0.4
+    ) {
+      const fadeSec = 0.15;
+      if (cutElapsedSec < fadeSec) {
+        subAlpha = Math.max(0, cutElapsedSec / fadeSec);
+      } else if (cutElapsedSec > cutDurationSec - fadeSec) {
+        subAlpha = Math.max(0, (cutDurationSec - cutElapsedSec) / fadeSec);
+      }
+    }
+
     ctx.save();
+    ctx.globalAlpha = subAlpha;
     const fontSize = Math.max(15, Math.round(base * 0.036));
     ctx.font = `600 ${fontSize}px ${fontFamily}`;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
 
     const maxTextW = w * 0.82;
-    const lines = wrapTextLines(ctx, trimmedCaption, maxTextW, 2);
+    const lines = wrapTextLines(ctx, trimmedSubtitle, maxTextW, 2);
     const lineH = fontSize * 1.32;
     const textW = Math.max(...lines.map((l) => ctx.measureText(l).width), fontSize * 2);
     const padX = Math.round(fontSize * 0.75);

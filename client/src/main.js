@@ -41,7 +41,6 @@ const state = {
   videoFadeEnabled: true,
   introTitle: '',
   keepCornerTitle: true,
-  bottomCaption: '',
   logoImg: null,
   logoPosition: 'bottom-right',
   logoSizePct: 10,
@@ -90,7 +89,6 @@ const audioHighpassCheck = document.getElementById('audioHighpassCheck');
 
 const introTitleInput = document.getElementById('introTitleInput');
 const keepCornerTitleCheck = document.getElementById('keepCornerTitleCheck');
-const bottomCaptionInput = document.getElementById('bottomCaptionInput');
 const logoPreview = document.getElementById('logoPreview');
 const logoInput = document.getElementById('logoInput');
 const logoRemoveBtn = document.getElementById('logoRemoveBtn');
@@ -117,6 +115,8 @@ const playAllBtn = document.getElementById('playAllBtn');
 const pauseBtn = document.getElementById('pauseBtn');
 const manualBlurModeBtn = document.getElementById('manualBlurModeBtn');
 const clearManualBlurBtn = document.getElementById('clearManualBlurBtn');
+const cutSubtitleInput = document.getElementById('cutSubtitleInput');
+const clearCutSubtitleBtn = document.getElementById('clearCutSubtitleBtn');
 const muteCheck = document.getElementById('muteCheck');
 
 const exportAspectSelect = document.getElementById('exportAspectSelect');
@@ -155,7 +155,6 @@ function getFaceOptions() {
 function getTitleOptions() {
   return {
     introTitle: state.introTitle,
-    bottomCaption: state.bottomCaption,
     introDurationSec: 3.0,
     keepCornerTitle: state.keepCornerTitle,
     aspectMode: state.aspectMode,
@@ -301,6 +300,19 @@ function updateManualBlurButtons() {
   previewCanvas.classList.toggle('drawing-blur', state.manualBlurMode);
 }
 
+function syncCutSubtitleInput() {
+  const activeCut = state.cuts[state.activeCutIndex];
+  if (!activeCut) {
+    cutSubtitleInput.value = '';
+    cutSubtitleInput.disabled = true;
+    clearCutSubtitleBtn.classList.add('hidden');
+    return;
+  }
+  cutSubtitleInput.disabled = false;
+  cutSubtitleInput.value = activeCut.subtitle || '';
+  clearCutSubtitleBtn.classList.toggle('hidden', !(activeCut.subtitle || '').trim());
+}
+
 function clearCutsState(statusMsg) {
   state.playAllMode = false;
   state.manualBlurMode = false;
@@ -325,6 +337,7 @@ function clearCutsState(statusMsg) {
   saveBestThumbBtn.disabled = true;
   exportMp4Btn.disabled = true;
   updateManualBlurButtons();
+  syncCutSubtitleInput();
   emptyOverlay.classList.remove('hidden');
   currentCutLabel.textContent = '프리뷰 대기 중';
   previewTime.textContent = '00:00.0 / 00:00.0';
@@ -602,8 +615,21 @@ keepCornerTitleCheck.addEventListener('change', (e) => {
   state.keepCornerTitle = e.target.checked;
 });
 
-bottomCaptionInput.addEventListener('input', (e) => {
-  state.bottomCaption = e.target.value;
+cutSubtitleInput.addEventListener('input', (e) => {
+  const cut = state.cuts[state.activeCutIndex];
+  if (!cut) return;
+  cut.subtitle = e.target.value;
+  clearCutSubtitleBtn.classList.toggle('hidden', !cut.subtitle.trim());
+  renderCuts();
+});
+
+clearCutSubtitleBtn.addEventListener('click', () => {
+  const cut = state.cuts[state.activeCutIndex];
+  if (!cut) return;
+  cut.subtitle = '';
+  syncCutSubtitleInput();
+  renderCuts();
+  cutSubtitleInput.focus();
 });
 
 logoInput.addEventListener('change', (e) => {
@@ -867,8 +893,9 @@ function renderCuts() {
 
     topRow.append(titleSpan, badgesDiv);
 
+    const hasSubtitle = Boolean((cut.subtitle || '').trim());
     let thumbWrap = null;
-    if (cut.thumbnail || speed > 1 || cut.manualBlurs?.length) {
+    if (cut.thumbnail || speed > 1 || cut.manualBlurs?.length || hasSubtitle) {
       thumbWrap = document.createElement('div');
       thumbWrap.className = 'cut-thumb-wrap';
       if (cut.thumbnail) {
@@ -879,7 +906,7 @@ function renderCuts() {
         img.loading = 'lazy';
         thumbWrap.appendChild(img);
       }
-      if (speed > 1 || cut.manualBlurs?.length) {
+      if (speed > 1 || cut.manualBlurs?.length || hasSubtitle) {
         const tagsDiv = document.createElement('div');
         tagsDiv.className = 'cut-thumb-tags';
         if (speed > 1) {
@@ -894,12 +921,26 @@ function renderCuts() {
           mbTag.textContent = `블러 ${cut.manualBlurs.length}`;
           tagsDiv.appendChild(mbTag);
         }
+        if (hasSubtitle) {
+          const subTag = document.createElement('span');
+          subTag.className = 'cut-mini-tag';
+          subTag.textContent = '자막';
+          tagsDiv.appendChild(subTag);
+        }
         thumbWrap.appendChild(tagsDiv);
       }
     }
 
     const timeDiv = document.createElement('div');
     timeDiv.textContent = `${formatTime(cut.start)} ~ ${formatTime(cut.end)}`;
+
+    let subPreviewDiv = null;
+    if (hasSubtitle) {
+      subPreviewDiv = document.createElement('div');
+      subPreviewDiv.className = 'cut-item-sub';
+      subPreviewDiv.title = cut.subtitle.trim();
+      subPreviewDiv.textContent = `💬 ${cut.subtitle.trim()}`;
+    }
 
     const fileDiv = document.createElement('div');
     fileDiv.className = 'cut-item-file';
@@ -968,6 +1009,7 @@ function renderCuts() {
 
     card.append(topRow);
     if (thumbWrap) card.append(thumbWrap);
+    if (subPreviewDiv) card.append(subPreviewDiv);
     card.append(timeDiv, fileDiv, editBar);
     card.addEventListener('click', () => {
       if (idx === state.activeCutIndex) {
@@ -1070,6 +1112,7 @@ function selectCut(index, autoPlay = false, { forceBgmSync = true } = {}) {
   state.dragBlurRect = null;
   updateActiveCutUI();
   updateManualBlurButtons();
+  syncCutSubtitleInput();
   scrollActiveCutIntoView();
   currentCutLabel.textContent = `컷 #${cut.id} / ${state.cuts.length} · ${cut.fileName}`;
   syncPreviewCanvasSize();
@@ -1223,7 +1266,7 @@ saveCurrentThumbBtn.addEventListener('click', async () => {
     }
     const blob = await createThumbnailPngBlob(tmp, {
       title: state.introTitle,
-      subtitle: state.bottomCaption,
+      subtitle: (cut.subtitle || '').trim(),
       logoImg: state.logoImg,
       logoOptions: getLogoOptions(),
     });
@@ -1288,7 +1331,7 @@ saveBestThumbBtn.addEventListener('click', async () => {
 
     const blob = await createThumbnailPngBlob(tmp, {
       title: state.introTitle,
-      subtitle: state.bottomCaption,
+      subtitle: (bestCut.subtitle || '').trim(),
       logoImg: state.logoImg,
       logoOptions: getLogoOptions(),
     });
@@ -1462,7 +1505,13 @@ function renderLoop() {
     const totalDur = getTotalCutsDuration();
     const curTimelineSec = getCutTimelineOffset(state.activeCutIndex) + relCur;
 
-    drawTitleOverlay(ctx, curTimelineSec, totalDur, getTitleOptions());
+    drawTitleOverlay(ctx, curTimelineSec, totalDur, {
+      ...getTitleOptions(),
+      cutSubtitle: cut.subtitle || '',
+      cutElapsedSec: relCur,
+      cutDurationSec: effDur,
+      subtitleFade: !sourceVideo.paused,
+    });
     if (state.logoImg) {
       drawLogoWatermark(ctx, state.logoImg, getLogoOptions());
     }
