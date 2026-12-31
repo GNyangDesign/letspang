@@ -193,13 +193,15 @@ function wrapTextLines(ctx, text, maxWidth, maxLines = 2) {
 }
 
 /**
- * 시작 3초 인트로 타이틀 카드 + 하단 한 줄 자막/메모 오버레이
+ * 시작 3초 인트로 타이틀 카드 + 인트로 종료 후 좌측 상단 타이틀 고정 + 하단 한 줄 자막/메모 오버레이
  */
 export function drawTitleOverlay(ctx, timelineSec, _totalSec, options = {}) {
   const {
     introTitle = '',
     bottomCaption = '',
     introDurationSec = 3.0,
+    keepCornerTitle = true,
+    aspectMode = '16:9',
   } = options;
 
   const trimmedTitle = (introTitle || '').trim();
@@ -255,6 +257,49 @@ export function drawTitleOverlay(ctx, timelineSec, _totalSec, options = {}) {
     lines.forEach((line, i) => {
       ctx.fillText(line, w / 2, startY + i * lineH, boxW - padX * 1.2);
     });
+    ctx.restore();
+  } else if (trimmedTitle && keepCornerTitle && timelineSec >= introDurationSec) {
+    // 1-b) 인트로 종료 후 좌측 상단 작은 코너 타이틀 고정
+    const fadeIn = Math.min(1, (timelineSec - introDurationSec) / 0.4);
+    ctx.save();
+    ctx.globalAlpha = fadeIn * 0.88;
+
+    const fontSize = Math.max(13, Math.round(base * 0.025));
+    ctx.font = `700 ${fontSize}px ${fontFamily}`;
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+
+    const maxTextW = Math.round(w * 0.52);
+    let label = trimmedTitle;
+    if (ctx.measureText(label).width > maxTextW) {
+      while (label.length > 1 && ctx.measureText(`${label}…`).width > maxTextW) {
+        label = label.slice(0, -1);
+      }
+      label = `${label}…`;
+    }
+
+    const marginX = Math.round(w * 0.032);
+    const marginY = Math.round(h * (aspectMode === '9:16' ? 0.06 : 0.035));
+    const barW = 3;
+    const padLeft = Math.round(fontSize * 0.55);
+    const padRight = Math.round(fontSize * 0.65);
+    const padY = Math.round(fontSize * 0.34);
+    const textW = ctx.measureText(label).width;
+    const boxW = barW + padLeft + textW + padRight;
+    const boxH = fontSize + padY * 2;
+
+    ctx.fillStyle = 'rgba(10, 12, 18, 0.54)';
+    drawRoundedRectPath(ctx, marginX, marginY, boxW, boxH, Math.round(fontSize * 0.32));
+    ctx.fill();
+
+    ctx.fillStyle = '#3b82f6';
+    drawRoundedRectPath(ctx, marginX, marginY, barW, boxH, 2);
+    ctx.fill();
+
+    ctx.fillStyle = '#ffffff';
+    ctx.shadowColor = 'rgba(0, 0, 0, 0.4)';
+    ctx.shadowBlur = 4;
+    ctx.fillText(label, marginX + barW + padLeft, marginY + boxH / 2 + 0.5);
     ctx.restore();
   }
 
@@ -391,10 +436,53 @@ export function applyCutAudioDsp(channels, sampleRate, options = {}) {
 }
 
 /**
+ * 채널 로고 워터마크 합성 (비율 유지, 우측 하단/상단 선택)
+ */
+export function drawLogoWatermark(ctx, logoImg, options = {}) {
+  if (!logoImg || !logoImg.complete || !(logoImg.naturalWidth > 0)) return;
+  const {
+    position = 'bottom-right',
+    sizePct = 10,
+    opacity = 0.75,
+    aspectMode = '16:9',
+  } = options;
+
+  const w = ctx.canvas.width;
+  const h = ctx.canvas.height;
+  const base = Math.min(w, h);
+  const targetPx = Math.max(24, Math.round(base * (sizePct / 100)));
+
+  const nw = logoImg.naturalWidth;
+  const nh = logoImg.naturalHeight;
+  const scale = targetPx / Math.max(nw, nh);
+  const logoW = Math.max(1, Math.round(nw * scale));
+  const logoH = Math.max(1, Math.round(nh * scale));
+
+  const padX = Math.round(w * 0.032);
+  const padY = Math.round(h * (aspectMode === '9:16' ? 0.055 : 0.035));
+  const x = w - padX - logoW;
+  const y = position === 'top-right' ? padY : h - padY - logoH;
+
+  ctx.save();
+  ctx.globalAlpha = Math.max(0.05, Math.min(1, opacity));
+  ctx.shadowColor = 'rgba(0, 0, 0, 0.35)';
+  ctx.shadowBlur = 6;
+  ctx.drawImage(logoImg, x, y, logoW, logoH);
+  ctx.restore();
+}
+
+/**
  * 유튜브용 1280x720 PNG 썸네일 생성
  */
 export function createThumbnailPngBlob(sourceCanvas, options = {}) {
-  const { title = '', subtitle = '', width = 1280, height = 720 } = options;
+  const {
+    title = '',
+    subtitle = '',
+    logoImg = null,
+    logoOptions = null,
+    width = 1280,
+    height = 720,
+  } = options;
 
   const out = document.createElement('canvas');
   out.width = width;
@@ -402,6 +490,10 @@ export function createThumbnailPngBlob(sourceCanvas, options = {}) {
   const ctx = out.getContext('2d');
 
   drawCover(ctx, sourceCanvas, sourceCanvas.width, sourceCanvas.height, width, height);
+
+  if (logoImg) {
+    drawLogoWatermark(ctx, logoImg, { ...logoOptions, aspectMode: '16:9' });
+  }
 
   const trimmedTitle = (title || '').trim();
   const trimmedSub = (subtitle || '').trim();

@@ -100,6 +100,7 @@ body {
   display: flex;
   flex-direction: column;
   gap: 14px;
+  min-width: 0;
 }
 
 .card,
@@ -109,6 +110,7 @@ body {
   border: 1px solid var(--border);
   border-radius: 12px;
   padding: 14px;
+  min-width: 0;
 }
 
 .card h2,
@@ -294,7 +296,7 @@ body {
 }
 
 .secondary-btn {
-  padding: 7px 12px;
+  padding: 7px 10px;
   border: 1px solid var(--border);
   border-radius: 8px;
   background: var(--card);
@@ -345,6 +347,22 @@ body {
   margin-top: 6px;
 }
 
+.logo-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.logo-preview {
+  width: 34px;
+  height: 34px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: #07080b;
+  object-fit: contain;
+  flex-shrink: 0;
+}
+
 .status-text {
   margin-top: 8px;
   font-size: 0.78rem;
@@ -371,8 +389,22 @@ body {
   display: flex;
   justify-content: space-between;
   align-items: center;
+  gap: 10px;
   margin-bottom: 10px;
   font-size: 0.85rem;
+}
+
+#currentCutLabel {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+#previewTime {
+  flex-shrink: 0;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
 }
 
 .canvas-stage {
@@ -415,7 +447,7 @@ body {
 .player-bar {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   margin-top: 10px;
   flex-wrap: wrap;
 }
@@ -426,7 +458,7 @@ body {
   gap: 4px;
   font-size: 0.8rem;
   color: var(--muted);
-  margin-left: 4px;
+  margin-left: 2px;
 }
 
 .export-group {
@@ -434,6 +466,7 @@ body {
   display: flex;
   align-items: center;
   gap: 6px;
+  flex-wrap: wrap;
 }
 
 .resolution-select {

@@ -11,6 +11,7 @@ import {
   drawFrameForAspect,
   drawManualBlurs,
   drawTitleOverlay,
+  drawLogoWatermark,
   drawVideoFade,
   createThumbnailPngBlob,
 } from './postEffects.js';
@@ -39,7 +40,12 @@ const state = {
   audioHighpass: true,
   videoFadeEnabled: true,
   introTitle: '',
+  keepCornerTitle: true,
   bottomCaption: '',
+  logoImg: null,
+  logoPosition: 'bottom-right',
+  logoSizePct: 10,
+  logoOpacity: 0.75,
   manualBlurMode: false,
   dragBlurRect: null,
 };
@@ -83,7 +89,17 @@ const audioNormalizeCheck = document.getElementById('audioNormalizeCheck');
 const audioHighpassCheck = document.getElementById('audioHighpassCheck');
 
 const introTitleInput = document.getElementById('introTitleInput');
+const keepCornerTitleCheck = document.getElementById('keepCornerTitleCheck');
 const bottomCaptionInput = document.getElementById('bottomCaptionInput');
+const logoPreview = document.getElementById('logoPreview');
+const logoInput = document.getElementById('logoInput');
+const logoRemoveBtn = document.getElementById('logoRemoveBtn');
+const logoStatus = document.getElementById('logoStatus');
+const logoPositionSelect = document.getElementById('logoPositionSelect');
+const logoSizeRange = document.getElementById('logoSizeRange');
+const logoSizeVal = document.getElementById('logoSizeVal');
+const logoOpacityRange = document.getElementById('logoOpacityRange');
+const logoOpacityVal = document.getElementById('logoOpacityVal');
 const videoFadeCheck = document.getElementById('videoFadeCheck');
 const saveCurrentThumbBtn = document.getElementById('saveCurrentThumbBtn');
 const saveBestThumbBtn = document.getElementById('saveBestThumbBtn');
@@ -141,8 +157,51 @@ function getTitleOptions() {
     introTitle: state.introTitle,
     bottomCaption: state.bottomCaption,
     introDurationSec: 3.0,
+    keepCornerTitle: state.keepCornerTitle,
+    aspectMode: state.aspectMode,
   };
 }
+
+function getLogoOptions() {
+  return {
+    position: state.logoPosition,
+    sizePct: state.logoSizePct,
+    opacity: state.logoOpacity,
+    aspectMode: state.aspectMode,
+  };
+}
+
+const LOGO_STORAGE_KEY = 'ultra_rough_cut_logo_v1';
+
+function applyLogoDataUrl(dataUrl, statusText) {
+  const img = new Image();
+  img.onload = () => {
+    state.logoImg = img;
+    logoPreview.src = dataUrl;
+    logoPreview.classList.remove('hidden');
+    logoRemoveBtn.classList.remove('hidden');
+    logoStatus.textContent = statusText;
+  };
+  img.onerror = () => {
+    state.logoImg = null;
+    logoPreview.classList.add('hidden');
+    logoRemoveBtn.classList.add('hidden');
+  };
+  img.src = dataUrl;
+}
+
+function loadSavedLogo() {
+  try {
+    const saved = localStorage.getItem(LOGO_STORAGE_KEY);
+    if (saved) {
+      applyLogoDataUrl(saved, '저장된 채널 로고 자동 로드됨');
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+loadSavedLogo();
 
 function getEffectiveCutDuration(cut) {
   return cut.duration / Math.max(1, Number(cut.speed) || 1);
@@ -539,8 +598,76 @@ introTitleInput.addEventListener('input', (e) => {
   state.introTitle = e.target.value;
 });
 
+keepCornerTitleCheck.addEventListener('change', (e) => {
+  state.keepCornerTitle = e.target.checked;
+});
+
 bottomCaptionInput.addEventListener('input', (e) => {
   state.bottomCaption = e.target.value;
+});
+
+logoInput.addEventListener('change', (e) => {
+  const file = e.target.files?.[0];
+  if (!file) return;
+  const objUrl = URL.createObjectURL(file);
+  const rawImg = new Image();
+  rawImg.onload = () => {
+    try {
+      const MAX_SIDE = 512;
+      const scale = Math.min(1, MAX_SIDE / Math.max(rawImg.naturalWidth || 1, rawImg.naturalHeight || 1));
+      const c = document.createElement('canvas');
+      c.width = Math.max(1, Math.round((rawImg.naturalWidth || 256) * scale));
+      c.height = Math.max(1, Math.round((rawImg.naturalHeight || 256) * scale));
+      c.getContext('2d').drawImage(rawImg, 0, 0, c.width, c.height);
+      const dataUrl = c.toDataURL('image/png');
+      let persisted = true;
+      try {
+        localStorage.setItem(LOGO_STORAGE_KEY, dataUrl);
+      } catch {
+        persisted = false;
+      }
+      applyLogoDataUrl(
+        dataUrl,
+        persisted ? `${file.name} (브라우저 자동 저장됨)` : `${file.name} (이번 세션 적용)`
+      );
+    } finally {
+      URL.revokeObjectURL(objUrl);
+    }
+  };
+  rawImg.onerror = () => {
+    URL.revokeObjectURL(objUrl);
+    logoStatus.textContent = '로고 이미지를 읽지 못했습니다.';
+  };
+  rawImg.src = objUrl;
+  logoInput.value = '';
+});
+
+logoRemoveBtn.addEventListener('click', () => {
+  state.logoImg = null;
+  logoPreview.removeAttribute('src');
+  logoPreview.classList.add('hidden');
+  logoRemoveBtn.classList.add('hidden');
+  logoStatus.textContent = '로고 미선택 (선택 시 브라우저에 자동 저장)';
+  try {
+    localStorage.removeItem(LOGO_STORAGE_KEY);
+  } catch {
+    // ignore
+  }
+});
+
+logoPositionSelect.addEventListener('change', (e) => {
+  state.logoPosition = e.target.value;
+});
+
+logoSizeRange.addEventListener('input', (e) => {
+  state.logoSizePct = Number(e.target.value);
+  logoSizeVal.textContent = String(state.logoSizePct);
+});
+
+logoOpacityRange.addEventListener('input', (e) => {
+  const pct = Number(e.target.value);
+  state.logoOpacity = pct / 100;
+  logoOpacityVal.textContent = String(pct);
 });
 
 videoFadeCheck.addEventListener('change', (e) => {
@@ -1097,6 +1224,8 @@ saveCurrentThumbBtn.addEventListener('click', async () => {
     const blob = await createThumbnailPngBlob(tmp, {
       title: state.introTitle,
       subtitle: state.bottomCaption,
+      logoImg: state.logoImg,
+      logoOptions: getLogoOptions(),
     });
     await downloadThumbnailBlob(blob, `cut${cut.id}`);
     analyzeStatus.textContent = `썸네일 저장 완료 (컷 #${cut.id})`;
@@ -1160,6 +1289,8 @@ saveBestThumbBtn.addEventListener('click', async () => {
     const blob = await createThumbnailPngBlob(tmp, {
       title: state.introTitle,
       subtitle: state.bottomCaption,
+      logoImg: state.logoImg,
+      logoOptions: getLogoOptions(),
     });
     await downloadThumbnailBlob(blob, `best_cut${bestCut.id}`);
     analyzeStatus.textContent = `베스트 컷(#${bestCut.id}) 썸네일 저장 완료`;
@@ -1259,6 +1390,8 @@ exportMp4Btn.addEventListener('click', async () => {
         enableNormalize: state.audioNormalize,
       },
       titleOptions: getTitleOptions(),
+      logoImg: state.logoImg,
+      logoOptions: getLogoOptions(),
       fadeEnabled: state.videoFadeEnabled,
       signal: exportAbortController.signal,
       onProgress: ({ percent, message }) => {
@@ -1330,6 +1463,9 @@ function renderLoop() {
     const curTimelineSec = getCutTimelineOffset(state.activeCutIndex) + relCur;
 
     drawTitleOverlay(ctx, curTimelineSec, totalDur, getTitleOptions());
+    if (state.logoImg) {
+      drawLogoWatermark(ctx, state.logoImg, getLogoOptions());
+    }
     if (state.videoFadeEnabled && !sourceVideo.paused) {
       drawVideoFade(ctx, curTimelineSec, totalDur, { enabled: true });
     }

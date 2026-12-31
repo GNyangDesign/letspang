@@ -166,14 +166,47 @@
           </section>
 
           <section class="card">
-            <h2>5. 타이틀 · 썸네일 · 마무리 효과</h2>
+            <h2>5. 타이틀 · 로고 · 썸네일 · 마무리</h2>
             <div class="option-col">
               <label for="introTitleInput">인트로 제목 (시작 3초 · 썸네일 문구)</label>
               <input id="introTitleInput" type="text" class="text-input" maxlength="60" placeholder="예: 수요일 저녁 전기자전거 배달" />
             </div>
+            <div class="option-row checkbox-row">
+              <label>
+                <input type="checkbox" id="keepCornerTitleCheck" checked />
+                인트로 종료 후 좌측 상단 타이틀 고정
+              </label>
+            </div>
             <div class="option-col">
               <label for="bottomCaptionInput">하단 한 줄 메모 / 부제</label>
               <input id="bottomCaptionInput" type="text" class="text-input" maxlength="80" placeholder="예: 풀페이스 헬멧을 구해야 하나..." />
+            </div>
+            <div class="option-col">
+              <label>채널 로고 워터마크 (자동 저장)</label>
+              <div class="logo-row">
+                <img id="logoPreview" class="logo-preview hidden" alt="채널 로고" />
+                <label class="secondary-btn upload-label" style="flex: 1;">
+                  로고 선택 (PNG/WebP/SVG)
+                  <input id="logoInput" type="file" accept="image/png,image/webp,image/svg+xml,image/jpeg" hidden />
+                </label>
+                <button type="button" id="logoRemoveBtn" class="icon-btn hidden" title="로고 제거">✕ 제거</button>
+              </div>
+              <div id="logoStatus" class="status-text" style="margin-top: 2px;">로고 미선택 (선택 시 브라우저에 자동 저장)</div>
+            </div>
+            <div class="option-row">
+              <label for="logoPositionSelect">로고 위치</label>
+              <select id="logoPositionSelect">
+                <option value="bottom-right" selected>우측 하단 (기본)</option>
+                <option value="top-right">우측 상단 (쇼츠·워터마크 회피)</option>
+              </select>
+            </div>
+            <div class="option-row">
+              <label for="logoSizeRange">로고 크기 (<span id="logoSizeVal">10</span>%)</label>
+              <input id="logoSizeRange" type="range" min="5" max="20" step="1" value="10" />
+            </div>
+            <div class="option-row">
+              <label for="logoOpacityRange">로고 투명도 (<span id="logoOpacityVal">75</span>%)</label>
+              <input id="logoOpacityRange" type="range" min="20" max="100" step="5" value="75" />
             </div>
             <div class="option-row checkbox-row">
               <label>

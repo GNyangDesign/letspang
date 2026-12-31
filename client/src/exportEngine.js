@@ -11,6 +11,7 @@ import {
   drawFrameForAspect,
   drawManualBlurs,
   drawTitleOverlay,
+  drawLogoWatermark,
   drawVideoFade,
   applyCutAudioDsp,
 } from './postEffects.js';
@@ -234,6 +235,8 @@ async function processVideoCutFast({
   totalTimelineSec,
   aspectMode = '16:9',
   titleOptions = null,
+  logoImg = null,
+  logoOptions = null,
   fadeEnabled = true,
   canvas,
   ctx,
@@ -350,6 +353,9 @@ async function processVideoCutFast({
         const globalSec = outTs / 1_000_000;
         if (titleOptions) {
           drawTitleOverlay(ctx, globalSec, totalTimelineSec, titleOptions);
+        }
+        if (logoImg) {
+          drawLogoWatermark(ctx, logoImg, { ...logoOptions, aspectMode });
         }
         if (fadeEnabled) {
           drawVideoFade(ctx, globalSec, totalTimelineSec, { enabled: true });
@@ -993,6 +999,8 @@ async function processVideoCutFallback({
   totalTimelineSec,
   aspectMode = '16:9',
   titleOptions = null,
+  logoImg = null,
+  logoOptions = null,
   fadeEnabled = true,
   canvas,
   ctx,
@@ -1063,6 +1071,9 @@ async function processVideoCutFallback({
       const globalSec = outTs / 1_000_000;
       if (titleOptions) {
         drawTitleOverlay(ctx, globalSec, totalTimelineSec, titleOptions);
+      }
+      if (logoImg) {
+        drawLogoWatermark(ctx, logoImg, { ...logoOptions, aspectMode });
       }
       if (fadeEnabled) {
         drawVideoFade(ctx, globalSec, totalTimelineSec, { enabled: true });
@@ -1174,6 +1185,8 @@ async function runExportPass({
   aspectMode = '16:9',
   audioDspOptions = null,
   titleOptions = null,
+  logoImg = null,
+  logoOptions = null,
   fadeEnabled = true,
   hardwareAcceleration,
   forceFallbackVideo,
@@ -1303,6 +1316,8 @@ async function runExportPass({
             totalTimelineSec,
             aspectMode,
             titleOptions,
+            logoImg,
+            logoOptions,
             fadeEnabled,
             canvas,
             ctx,
@@ -1335,6 +1350,8 @@ async function runExportPass({
           totalTimelineSec,
           aspectMode,
           titleOptions,
+          logoImg,
+          logoOptions,
           fadeEnabled,
           canvas,
           ctx,
@@ -1526,6 +1543,8 @@ export async function exportCutsToMp4({
   bgmVolume = 0.35,
   audioDspOptions = { enableHighpass: true, enableNormalize: true },
   titleOptions = null,
+  logoImg = null,
+  logoOptions = null,
   fadeEnabled = true,
   signal,
   onProgress,
@@ -1635,6 +1654,8 @@ export async function exportCutsToMp4({
     aspectMode,
     audioDspOptions,
     titleOptions,
+    logoImg,
+    logoOptions,
     fadeEnabled,
     fileHandle,
     faceEngine,
