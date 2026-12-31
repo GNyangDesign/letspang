@@ -576,12 +576,32 @@ bgmInput.addEventListener('change', (e) => {
   state.bgmFile = file;
   state.bgmUrl = URL.createObjectURL(file);
   bgmAudio.src = state.bgmUrl;
+  bgmAudio.load();
   bgmAudio.volume = state.bgmVolume;
   bgmAudio.muted = muteCheck.checked;
   bgmRemoveBtn.classList.remove('hidden');
   bgmStatus.textContent = `로드 중: ${file.name}`;
   bgmAudio.onloadedmetadata = () => {
     bgmStatus.textContent = `${file.name} (${formatTime(bgmAudio.duration)}) · 자동 반복`;
+    if (!sourceVideo.paused && state.activeCutIndex >= 0 && state.cuts[state.activeCutIndex]) {
+      const cut = state.cuts[state.activeCutIndex];
+      const speed = Math.max(1, Number(cut.speed) || 1);
+      const relCur = Math.max(0, (sourceVideo.currentTime - cut.start) / speed);
+      const timelineSec = getCutTimelineOffset(state.activeCutIndex) + relCur;
+      if (bgmAudio.duration && Number.isFinite(bgmAudio.duration)) {
+        bgmAudio.currentTime = timelineSec % bgmAudio.duration;
+      }
+      bgmAudio.play().catch(() => {});
+    }
+  };
+  bgmAudio.onerror = () => {
+    if (state.bgmUrl) URL.revokeObjectURL(state.bgmUrl);
+    state.bgmFile = null;
+    state.bgmUrl = null;
+    bgmAudio.removeAttribute('src');
+    bgmAudio.load();
+    bgmRemoveBtn.classList.add('hidden');
+    bgmStatus.textContent = `BGM 로드 실패: ${file.name} (브라우저에서 지원하지 않는 오디오 형식)`;
   };
   bgmInput.value = '';
 });

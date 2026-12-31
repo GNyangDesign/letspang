@@ -383,7 +383,7 @@ export function drawVideoFade(ctx, timelineSec, totalSec, options = {}) {
  * channels: Float32Array[] (in-place 수정)
  */
 export function applyCutAudioDsp(channels, sampleRate, options = {}) {
-  const { enableHighpass = true, enableNormalize = true } = options;
+  const { enableHighpass = true, enableNormalize = true, hasBgm = false } = options;
   if (!channels || channels.length === 0 || !sampleRate) return;
 
   // 1) 110Hz 2차 버터워스 고역통과 필터
@@ -418,14 +418,15 @@ export function applyCutAudioDsp(channels, sampleRate, options = {}) {
     }
   }
 
-  // 2) 활성 RMS 측정 후 유튜브 기준(-14 LUFS 근사, RMS ≈ 0.18)으로 컷 단위 정규화 + 소프트 리미터
+  // 2) 활성 RMS 측정 후 유튜브 기준(-14 LUFS 근사) 정규화 + 소프트 리미터
+  //    BGM이 함께 있을 때는 원본 과증폭을 억제해 BGM이 묻히지 않도록 밸런스 조정
   if (enableNormalize) {
     let sumSq = 0;
     let activeCount = 0;
     for (const chData of channels) {
       for (let i = 0; i < chData.length; i++) {
         const v = chData[i];
-        if (Math.abs(v) > 0.004) {
+        if (Math.abs(v) > 0.012) {
           sumSq += v * v;
           activeCount++;
         }
@@ -436,8 +437,9 @@ export function applyCutAudioDsp(channels, sampleRate, options = {}) {
     const rms = Math.sqrt(sumSq / activeCount);
     if (rms < 0.002) return;
 
-    const targetRms = 0.18;
-    const gain = Math.max(0.35, Math.min(6.0, targetRms / rms));
+    const targetRms = hasBgm ? 0.12 : 0.17;
+    const maxGain = hasBgm ? 3.0 : 3.5;
+    const gain = Math.max(0.35, Math.min(maxGain, targetRms / rms));
     const knee = 0.85;
     const headroom = 1 - knee;
 
@@ -450,6 +452,44 @@ export function applyCutAudioDsp(channels, sampleRate, options = {}) {
         }
         chData[i] = v;
       }
+    }
+  }
+}
+
+/**
+ * BGM 채널 RMS 자동 정규화 (곡별 음량 편차 보정 + 소프트 리미터)
+ */
+export function normalizeBgmChannels(channels, targetRms = 0.18) {
+  if (!channels || channels.length === 0) return;
+
+  let sumSq = 0;
+  let activeCount = 0;
+  for (const chData of channels) {
+    for (let i = 0; i < chData.length; i++) {
+      const v = chData[i];
+      if (Math.abs(v) > 0.005) {
+        sumSq += v * v;
+        activeCount++;
+      }
+    }
+  }
+  if (activeCount < 64) return;
+
+  const rms = Math.sqrt(sumSq / activeCount);
+  if (rms < 0.002) return;
+
+  const gain = Math.max(0.25, Math.min(3.0, targetRms / rms));
+  const knee = 0.88;
+  const headroom = 1 - knee;
+
+  for (const chData of channels) {
+    for (let i = 0; i < chData.length; i++) {
+      let v = chData[i] * gain;
+      const abs = Math.abs(v);
+      if (abs > knee) {
+        v = Math.sign(v) * (knee + headroom * Math.tanh((abs - knee) / headroom));
+      }
+      chData[i] = v;
     }
   }
 }

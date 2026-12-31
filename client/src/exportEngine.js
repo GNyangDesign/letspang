@@ -14,6 +14,7 @@ import {
   drawLogoWatermark,
   drawVideoFade,
   applyCutAudioDsp,
+  normalizeBgmChannels,
 } from './postEffects.js';
 
 const DEFAULT_FPS = 30;
@@ -459,22 +460,37 @@ async function processVideoCutFast({
 
 /**
  * 로컬 BGM 오디오 파일을 디코딩하고 영상 오디오 샘플레이트/채널 수에 맞게 리샘플링
+ * - AudioContext({ sampleRate }) 우선 사용으로 불필요한 전체 리샘플링 방지
+ * - OfflineAudioContext 폴백 시 maxDurationSec만큼만 렌더링해 장시간 파일 메모리 초과 방지
  */
-async function prepareBgmData(bgmFile, targetSampleRate, targetChannels) {
+async function prepareBgmData(
+  bgmFile,
+  targetSampleRate,
+  targetChannels,
+  maxDurationSec = 0,
+  normalize = true
+) {
   if (!bgmFile) return null;
   const arrayBuffer = await bgmFile.arrayBuffer();
   const AudioCtx = window.AudioContext || window.webkitAudioContext;
-  const ctx = new AudioCtx();
+  let ctx;
+  try {
+    ctx = new AudioCtx({ sampleRate: targetSampleRate });
+  } catch {
+    ctx = new AudioCtx();
+  }
   let decoded;
   try {
-    decoded = await ctx.decodeAudioData(arrayBuffer);
+    decoded = await ctx.decodeAudioData(arrayBuffer.slice(0));
   } finally {
     await ctx.close();
   }
 
   let finalBuf = decoded;
   if (decoded.sampleRate !== targetSampleRate || decoded.numberOfChannels < targetChannels) {
-    const outLength = Math.max(1, Math.ceil(decoded.duration * targetSampleRate));
+    const renderDur =
+      maxDurationSec > 0 ? Math.min(decoded.duration, maxDurationSec) : decoded.duration;
+    const outLength = Math.max(1, Math.ceil(renderDur * targetSampleRate));
     const offline = new OfflineAudioContext(targetChannels, outLength, targetSampleRate);
     const src = offline.createBufferSource();
     src.buffer = decoded;
@@ -485,7 +501,14 @@ async function prepareBgmData(bgmFile, targetSampleRate, targetChannels) {
 
   const channels = [];
   for (let ch = 0; ch < targetChannels; ch++) {
-    channels.push(finalBuf.getChannelData(Math.min(ch, finalBuf.numberOfChannels - 1)));
+    channels.push(
+      ch < finalBuf.numberOfChannels
+        ? finalBuf.getChannelData(ch)
+        : new Float32Array(finalBuf.getChannelData(0))
+    );
+  }
+  if (normalize) {
+    normalizeBgmChannels(channels, 0.18);
   }
   return {
     sampleRate: targetSampleRate,
@@ -524,9 +547,11 @@ function sampleBgmAt(bgmData, ch, globalSampleIdx, totalExpectedSamples) {
 }
 
 function softClip(x) {
-  if (x > 1) return 1;
-  if (x < -1) return -1;
-  return x;
+  const knee = 0.88;
+  const abs = Math.abs(x);
+  if (abs <= knee) return x;
+  const headroom = 1 - knee;
+  return Math.sign(x) * (knee + headroom * Math.tanh((abs - knee) / headroom));
 }
 
 /**
@@ -537,7 +562,7 @@ async function prepareFallbackVideoAudio(file, targetSampleRate, targetChannels)
   const MAX_FALLBACK_BYTES = 500 * 1024 * 1024;
   if (!file || file.size > MAX_FALLBACK_BYTES) return null;
   try {
-    const data = await prepareBgmData(file, targetSampleRate, targetChannels);
+    const data = await prepareBgmData(file, targetSampleRate, targetChannels, 0, false);
     if (data) {
       console.info(`[WebAudio 폴백] 본 영상 오디오 추출 성공: ${file.name} (${data.sampleRate}Hz)`);
     }
@@ -891,6 +916,15 @@ async function processAudioCutFast({
   }
 
   if (decodedAudio.length === 0) return false;
+
+  // 다중 영상 간 샘플레이트 불일치 시 AudioEncoder 오류 방지를 위해 WebAudio 리샘플 폴백으로 위임
+  if (decodedAudio[0].sampleRate && decodedAudio[0].sampleRate !== targetSampleRate) {
+    console.info(
+      `[MP4] 오디오 샘플레이트 불일치(${decodedAudio[0].sampleRate}Hz != ${targetSampleRate}Hz) → WebAudio 리샘플 폴백`
+    );
+    while (decodedAudio.length > 0) decodedAudio.pop().close();
+    return false;
+  }
 
   // 비디오 컷 길이(targetDurationUs)에 정확히 맞춰 샘플 단위 수집 → DSP(하이패스+자동 음량정규화) → 페이드/BGM 믹싱
   const sampleRate = decodedAudio[0].sampleRate || targetSampleRate;
@@ -1278,10 +1312,12 @@ async function runExportPass({
   videoEncoder.configure(selected.config);
 
   let audioEncoder = null;
+  let audioEncodeError = null;
   if (enableAudio) {
     audioEncoder = new window.AudioEncoder({
       output: (chunk, meta) => muxer.addAudioChunk(chunk, meta),
       error: (err) => {
+        audioEncodeError = err;
         console.warn('AudioEncoder 오류:', err);
       },
     });
@@ -1502,6 +1538,13 @@ async function runExportPass({
       throw new Error(`인코더(${selected.config.codec})가 MP4 메타데이터(decoderConfig)를 출력하지 않았습니다.`);
     }
 
+    const hasBgmApplied = Boolean(bgmData && bgmVolume > 0);
+    const audioSuffix = audioEncodeError
+      ? ' · 오디오 인코딩 경고'
+      : hasBgmApplied
+        ? ' · BGM 포함'
+        : '';
+
     muxer.finalize();
     if (writableStream) {
       await writableStream.close();
@@ -1513,11 +1556,14 @@ async function runExportPass({
       } catch {
         // ignore
       }
-      onProgress?.({ percent: 100, message: `디스크 저장 완료!${sizeText}` });
+      onProgress?.({ percent: 100, message: `디스크 저장 완료!${sizeText}${audioSuffix}` });
       return { blob: null, savedToDisk: true, fileName: fileHandle.name };
     }
     const blob = new Blob([target.buffer], { type: 'video/mp4' });
-    onProgress?.({ percent: 100, message: `완료! (${(blob.size / (1024 * 1024)).toFixed(1)} MB)` });
+    onProgress?.({
+      percent: 100,
+      message: `완료! (${(blob.size / (1024 * 1024)).toFixed(1)} MB)${audioSuffix}`,
+    });
     return { blob, savedToDisk: false };
   } finally {
     if (writableStream && !streamClosed) {
@@ -1629,22 +1675,34 @@ export async function exportCutsToMp4({
     }
   }
 
-  let bgmData = null;
-  if (enableAudio && bgmFile) {
-    onProgress?.({ percent: 4, message: 'BGM 오디오 디코딩 및 리샘플링 중...' });
-    try {
-      bgmData = await prepareBgmData(bgmFile, audioSampleRate, audioChannels);
-    } catch (err) {
-      console.warn('BGM 디코딩 실패 (원본 오디오만 출력):', err);
-      bgmData = null;
-    }
-  }
-
   const totalExpectedSec = cuts.reduce(
     (sum, c) => sum + c.duration / Math.max(1, Number(c.speed) || 1),
     0
   );
   const totalExpectedAudioSamples = Math.round(totalExpectedSec * audioSampleRate);
+
+  if (bgmFile && !enableAudio) {
+    throw new Error('브라우저 AAC 오디오 인코더를 사용할 수 없어 BGM을 포함할 수 없습니다.');
+  }
+
+  let bgmData = null;
+  if (enableAudio && bgmFile) {
+    onProgress?.({ percent: 4, message: 'BGM 오디오 디코딩 및 리샘플링 중...' });
+    try {
+      bgmData = await prepareBgmData(
+        bgmFile,
+        audioSampleRate,
+        audioChannels,
+        totalExpectedSec + 4,
+        true
+      );
+    } catch (err) {
+      console.error('BGM 디코딩 실패:', err);
+      throw new Error(
+        `BGM 디코딩 실패 (${bgmFile.name}): ${err.message || '지원되지 않는 오디오 형식'}. 다른 MP3/WAV 파일을 선택하거나 BGM을 제거한 뒤 다시 시도해 주세요.`
+      );
+    }
+  }
 
   const baseParams = {
     videos,
@@ -1664,7 +1722,10 @@ export async function exportCutsToMp4({
     totalExpectedAudioSamples,
     totalTimelineSec: totalExpectedSec,
     aspectMode,
-    audioDspOptions,
+    audioDspOptions: {
+      ...audioDspOptions,
+      hasBgm: Boolean(bgmData && bgmVolume > 0),
+    },
     titleOptions,
     logoImg,
     logoOptions,
