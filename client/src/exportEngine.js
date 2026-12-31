@@ -7,7 +7,13 @@
 import { createFile as createMP4File, DataStream, Endianness } from 'mp4box';
 import { Muxer, ArrayBufferTarget, FileSystemWritableFileStreamTarget } from 'mp4-muxer';
 import { feedMp4MoovToBox } from './mp4MoovLoader.js';
-import { drawContain } from './faceEngine.js';
+import {
+  drawFrameForAspect,
+  drawManualBlurs,
+  drawTitleOverlay,
+  drawVideoFade,
+  applyCutAudioDsp,
+} from './postEffects.js';
 
 const DEFAULT_FPS = 30;
 
@@ -164,12 +170,27 @@ async function parseMp4FileIndex(file) {
 }
 
 /**
- * 첫 번째 컷 기준으로 출력 해상도(짝수 보장) 계산 — 프리뷰/내보내기 종횡비 통일용
+ * 출력 해상도(짝수 보장) 계산 — 프리뷰/내보내기 종횡비(16:9 / 9:16 쇼츠) 통일용
  */
-export function computeOutputDimensions(videos, cuts, resolution = '1080p') {
+export function computeOutputDimensions(videos, cuts, resolution = '1080p', aspectMode = '16:9') {
   const firstVideo = (cuts?.length ? videos?.[cuts[0].fileIndex] : null) || videos?.[0];
   let outW = firstVideo?.width || 1920;
   let outH = firstVideo?.height || 1080;
+
+  if (aspectMode === '9:16') {
+    if (resolution === '1080p') {
+      return { width: 1080, height: 1920 };
+    }
+    if (resolution === '720p') {
+      return { width: 720, height: 1280 };
+    }
+    const baseH = Math.max(720, firstVideo?.height || 1920);
+    const evenH = baseH % 2 === 0 ? baseH : baseH + 1;
+    let evenW = Math.round((evenH * 9) / 16);
+    evenW = evenW % 2 === 0 ? evenW : evenW + 1;
+    return { width: evenW, height: evenH };
+  }
+
   if (resolution === '1080p') {
     const ratio = outW / outH;
     outH = 1080;
@@ -185,6 +206,24 @@ export function computeOutputDimensions(videos, cuts, resolution = '1080p') {
 }
 
 /**
+ * 전체 타임라인 기준 원본 오디오 인트로 0.5s 페이드인 / 엔딩 1.5s 페이드아웃 계수
+ */
+function getGlobalAudioFadeFactor(globalSampleIdx, totalExpectedSamples, sampleRate, fadeEnabled) {
+  if (!fadeEnabled || !totalExpectedSamples || !sampleRate) return 1;
+  let factor = 1;
+  const inSamples = Math.floor(sampleRate * 0.5);
+  const outSamples = Math.floor(sampleRate * 1.5);
+  if (inSamples > 0 && globalSampleIdx < inSamples) {
+    factor = Math.min(factor, Math.max(0, globalSampleIdx / inSamples));
+  }
+  if (outSamples > 0 && totalExpectedSamples > outSamples && globalSampleIdx >= totalExpectedSamples - outSamples) {
+    const rem = Math.max(0, totalExpectedSamples - globalSampleIdx);
+    factor = Math.min(factor, rem / outSamples);
+  }
+  return factor;
+}
+
+/**
  * MP4 고속 경로: 컷 1개의 비디오 구간만 키프레임부터 부분 디코딩 → 얼굴 합성 → 인코딩
  * 반환값: { durationUs, encodedCount }
  */
@@ -192,6 +231,10 @@ async function processVideoCutFast({
   media,
   cut,
   timelineOffsetUs,
+  totalTimelineSec,
+  aspectMode = '16:9',
+  titleOptions = null,
+  fadeEnabled = true,
   canvas,
   ctx,
   videoEncoder,
@@ -203,6 +246,7 @@ async function processVideoCutFast({
   signal,
   onFrameProgress,
 }) {
+  const speed = Math.max(1, Number(cut.speed) || 1);
   const { samples, timescale, config } = media.video;
   const baseCts = samples[0]?.cts || 0;
   const startTs = baseCts + cut.start * timescale;
@@ -267,26 +311,48 @@ async function processVideoCutFast({
         if (firstFrameTs === null) {
           firstFrameTs = frame.timestamp;
         }
-        // 원본 프레임 타임스탬프를 그대로 유지 (첫 프레임 기준 0부터 시작, 단조 증가 보장)
-        let relUs = Math.max(0, frame.timestamp - firstFrameTs);
+        const rawRelUs = Math.max(0, frame.timestamp - firstFrameTs);
+        let relUs = speed > 1 ? Math.round(rawRelUs / speed) : rawRelUs;
+        if (speed > 1 && lastOutRelUs >= 0 && relUs - lastOutRelUs < frameDurationUs * 0.85) {
+          continue;
+        }
         if (relUs <= lastOutRelUs) {
           relUs = lastOutRelUs + 1000;
         }
-        const durUs = frame.duration && frame.duration > 0 ? frame.duration : lastFrameDurUs;
+        const durUs =
+          speed > 1
+            ? frameDurationUs
+            : frame.duration && frame.duration > 0
+              ? frame.duration
+              : lastFrameDurUs;
         lastOutRelUs = relUs;
         lastFrameDurUs = durUs;
 
-        const contentRect = drawContain(
+        const contentRect = drawFrameForAspect(
           ctx,
           frame,
           frame.displayWidth || frame.codedWidth,
           frame.displayHeight || frame.codedHeight,
           canvas.width,
-          canvas.height
+          canvas.height,
+          aspectMode
         );
 
         if (faceBlurEnabled && faceEngine?.ready) {
           faceEngine.applyPrivacyOnCanvas(ctx, faceOptions, relUs / 1000, contentRect);
+        }
+
+        if (cut.manualBlurs?.length) {
+          drawManualBlurs(ctx, cut.manualBlurs, faceOptions);
+        }
+
+        const outTs = timelineOffsetUs + relUs;
+        const globalSec = outTs / 1_000_000;
+        if (titleOptions) {
+          drawTitleOverlay(ctx, globalSec, totalTimelineSec, titleOptions);
+        }
+        if (fadeEnabled) {
+          drawVideoFade(ctx, globalSec, totalTimelineSec, { enabled: true });
         }
 
         while (videoEncoder.encodeQueueSize > 12) {
@@ -294,7 +360,6 @@ async function processVideoCutFast({
           await sleep(10);
         }
 
-        const outTs = timelineOffsetUs + relUs;
         const outFrame = new window.VideoFrame(canvas, {
           timestamp: outTs,
           duration: durUs,
@@ -302,7 +367,7 @@ async function processVideoCutFast({
         videoEncoder.encode(outFrame, { keyFrame: encodedCount === 0 || encodedCount % 60 === 0 });
         outFrame.close();
         encodedCount++;
-        onFrameProgress?.(Math.min(1, relUs / Math.max(1, cutEndUs - cutStartUs)));
+        onFrameProgress?.(Math.min(1, rawRelUs / Math.max(1, cutEndUs - cutStartUs)));
       } finally {
         frame.close();
       }
@@ -484,6 +549,8 @@ async function processAudioCutFromBuffer({
   bgmData,
   originalVolume = 1,
   bgmVolume = 0.35,
+  audioDspOptions = null,
+  fadeEnabled = true,
   audioEncoder,
   targetSampleRate,
   targetChannels,
@@ -500,8 +567,23 @@ async function processAudioCutFromBuffer({
   const totalFrames = Math.max(1, Math.round(cutDurSec * sampleRate));
   const fadeFrames = Math.min(Math.floor(sampleRate * 0.025), Math.floor(totalFrames / 4));
   const cutStartGlobalSample = Math.round((timelineOffsetUs / 1_000_000) * sampleRate);
-  const chunkSize = 1024;
 
+  const origChannels = [];
+  for (let ch = 0; ch < targetChannels; ch++) {
+    const srcChData = audioDataBuf.channels[Math.min(ch, audioDataBuf.channels.length - 1)];
+    const buf = new Float32Array(totalFrames);
+    for (let f = 0; f < totalFrames; f++) {
+      const srcIdx = startSample + f;
+      buf[f] = srcIdx < srcChData.length ? srcChData[srcIdx] : 0;
+    }
+    origChannels.push(buf);
+  }
+
+  if (audioDspOptions && (audioDspOptions.enableHighpass || audioDspOptions.enableNormalize)) {
+    applyCutAudioDsp(origChannels, sampleRate, audioDspOptions);
+  }
+
+  const chunkSize = 1024;
   let runningUs = timelineOffsetUs;
   let offset = 0;
 
@@ -511,13 +593,13 @@ async function processAudioCutFromBuffer({
     const planar = new Float32Array(takeFrames * targetChannels);
 
     for (let ch = 0; ch < targetChannels; ch++) {
-      const srcChData = audioDataBuf.channels[Math.min(ch, audioDataBuf.channels.length - 1)];
+      const srcBuf = origChannels[ch];
       const dest = planar.subarray(ch * takeFrames, (ch + 1) * takeFrames);
 
       for (let f = 0; f < takeFrames; f++) {
         const globalCutIdx = offset + f;
-        const srcIdx = startSample + globalCutIdx;
-        let orig = srcIdx < srcChData.length ? srcChData[srcIdx] * originalVolume : 0;
+        const gIdx = cutStartGlobalSample + globalCutIdx;
+        let orig = srcBuf[globalCutIdx] * originalVolume;
 
         if (fadeFrames > 0) {
           if (globalCutIdx < fadeFrames) {
@@ -527,15 +609,10 @@ async function processAudioCutFromBuffer({
             orig *= 0.5 * (1 - Math.cos((Math.PI * rem) / fadeFrames));
           }
         }
+        orig *= getGlobalAudioFadeFactor(gIdx, totalExpectedAudioSamples, sampleRate, fadeEnabled);
 
         if (bgmData && bgmVolume > 0) {
-          const bgmVal =
-            sampleBgmAt(
-              bgmData,
-              ch,
-              cutStartGlobalSample + globalCutIdx,
-              totalExpectedAudioSamples
-            ) * bgmVolume;
+          const bgmVal = sampleBgmAt(bgmData, ch, gIdx, totalExpectedAudioSamples) * bgmVolume;
           dest[f] = softClip(orig + bgmVal);
         } else {
           dest[f] = softClip(orig);
@@ -565,7 +642,7 @@ async function processAudioCutFromBuffer({
 }
 
 /**
- * 원본 오디오가 없는 컷에 대해 BGM 단독으로 오디오 프레임 생성 및 AAC 인코딩
+ * 원본 오디오가 없거나 배속(타임랩스) 컷에 대해 BGM 단독(또는 무음) 오디오 프레임 생성 및 AAC 인코딩
  */
 async function processBgmOnlyCut({
   bgmData,
@@ -578,12 +655,13 @@ async function processBgmOnlyCut({
   targetChannels,
   signal,
 }) {
-  if (!bgmData || !audioEncoder || bgmVolume <= 0) return;
+  if (!audioEncoder) return;
 
   const sampleRate = targetSampleRate;
   const totalFrames = Math.max(1, Math.round((targetDurationUs / 1_000_000) * sampleRate));
   const chunkSize = 1024;
   const cutStartGlobalSample = Math.round((timelineOffsetUs / 1_000_000) * sampleRate);
+  const useBgm = Boolean(bgmData && bgmVolume > 0);
 
   let runningUs = timelineOffsetUs;
   let offset = 0;
@@ -593,11 +671,13 @@ async function processBgmOnlyCut({
     const takeFrames = Math.min(chunkSize, totalFrames - offset);
     const planar = new Float32Array(takeFrames * targetChannels);
 
-    for (let ch = 0; ch < targetChannels; ch++) {
-      const dest = planar.subarray(ch * takeFrames, (ch + 1) * takeFrames);
-      for (let f = 0; f < takeFrames; f++) {
-        const gIdx = cutStartGlobalSample + offset + f;
-        dest[f] = softClip(sampleBgmAt(bgmData, ch, gIdx, totalExpectedAudioSamples) * bgmVolume);
+    if (useBgm) {
+      for (let ch = 0; ch < targetChannels; ch++) {
+        const dest = planar.subarray(ch * takeFrames, (ch + 1) * takeFrames);
+        for (let f = 0; f < takeFrames; f++) {
+          const gIdx = cutStartGlobalSample + offset + f;
+          dest[f] = softClip(sampleBgmAt(bgmData, ch, gIdx, totalExpectedAudioSamples) * bgmVolume);
+        }
       }
     }
 
@@ -713,6 +793,8 @@ async function processAudioCutFast({
   bgmData,
   originalVolume = 1,
   bgmVolume = 0.35,
+  audioDspOptions = null,
+  fadeEnabled = true,
   audioEncoder,
   targetSampleRate,
   targetChannels,
@@ -798,31 +880,27 @@ async function processAudioCutFast({
 
   if (decodedAudio.length === 0) return false;
 
-  // 비디오 컷 길이(targetDurationUs)에 정확히 맞춰 샘플 단위 트리밍 + 25ms 미세 페이드
+  // 비디오 컷 길이(targetDurationUs)에 정확히 맞춰 샘플 단위 수집 → DSP(하이패스+자동 음량정규화) → 페이드/BGM 믹싱
   const sampleRate = decodedAudio[0].sampleRate || targetSampleRate;
   const targetTotalFrames = Math.max(1, Math.round(cutDurSec * sampleRate));
   const decodedTotalFrames = decodedAudio.reduce((sum, ad) => sum + ad.numberOfFrames, 0);
   const actualTotalFrames = Math.min(decodedTotalFrames, targetTotalFrames);
   const fadeFrames = Math.min(Math.floor(sampleRate * 0.025), Math.floor(actualTotalFrames / 4));
 
-  const cutStartGlobalSample = Math.round((timelineOffsetUs / 1_000_000) * sampleRate);
-  let runningUs = timelineOffsetUs;
-  let processedFrames = 0;
+  const origChannels = Array.from({ length: targetChannels }, () => new Float32Array(actualTotalFrames));
+  let copiedFrames = 0;
 
   for (const ad of decodedAudio) {
     try {
-      throwIfAborted(signal);
-      const remaining = actualTotalFrames - processedFrames;
+      const remaining = actualTotalFrames - copiedFrames;
       if (remaining <= 0) continue;
 
       const srcFrames = ad.numberOfFrames;
       const takeFrames = Math.min(srcFrames, remaining);
       const srcCh = ad.numberOfChannels;
-      const planar = new Float32Array(takeFrames * targetChannels);
 
       for (let ch = 0; ch < targetChannels; ch++) {
         const readCh = Math.min(ch, srcCh - 1);
-        const dest = planar.subarray(ch * takeFrames, (ch + 1) * takeFrames);
         const fullCh = new Float32Array(srcFrames);
         try {
           ad.copyTo(fullCh, { planeIndex: readCh, format: 'f32-planar' });
@@ -833,57 +911,74 @@ async function processAudioCutFast({
             fullCh[f] = interleaved[f * srcCh + readCh];
           }
         }
-        dest.set(fullCh.subarray(0, takeFrames));
-
-        for (let f = 0; f < takeFrames; f++) {
-          const globalCutIdx = processedFrames + f;
-          let orig = dest[f] * originalVolume;
-
-          if (fadeFrames > 0) {
-            if (globalCutIdx < fadeFrames) {
-              orig *= 0.5 * (1 - Math.cos((Math.PI * globalCutIdx) / fadeFrames));
-            } else if (globalCutIdx >= actualTotalFrames - fadeFrames) {
-              const rem = actualTotalFrames - 1 - globalCutIdx;
-              orig *= 0.5 * (1 - Math.cos((Math.PI * rem) / fadeFrames));
-            }
-          }
-
-          if (bgmData && bgmVolume > 0) {
-            const bgmVal =
-              sampleBgmAt(
-                bgmData,
-                ch,
-                cutStartGlobalSample + globalCutIdx,
-                totalExpectedAudioSamples
-              ) * bgmVolume;
-            dest[f] = softClip(orig + bgmVal);
-          } else {
-            dest[f] = softClip(orig);
-          }
-        }
+        origChannels[ch].set(fullCh.subarray(0, takeFrames), copiedFrames);
       }
 
-      processedFrames += takeFrames;
-
-      const outData = new window.AudioData({
-        format: 'f32-planar',
-        sampleRate,
-        numberOfFrames: takeFrames,
-        numberOfChannels: targetChannels,
-        timestamp: runningUs,
-        data: planar,
-      });
-
-      while (audioEncoder.encodeQueueSize > 20) {
-        await sleep(5);
-      }
-      audioEncoder.encode(outData);
-      outData.close();
-
-      runningUs += Math.round((takeFrames / sampleRate) * 1_000_000);
+      copiedFrames += takeFrames;
     } finally {
       ad.close();
     }
+  }
+
+  if (audioDspOptions && (audioDspOptions.enableHighpass || audioDspOptions.enableNormalize)) {
+    applyCutAudioDsp(origChannels, sampleRate, audioDspOptions);
+  }
+
+  const cutStartGlobalSample = Math.round((timelineOffsetUs / 1_000_000) * sampleRate);
+  const chunkSize = 1024;
+  let runningUs = timelineOffsetUs;
+  let offset = 0;
+
+  while (offset < actualTotalFrames) {
+    throwIfAborted(signal);
+    const takeFrames = Math.min(chunkSize, actualTotalFrames - offset);
+    const planar = new Float32Array(takeFrames * targetChannels);
+
+    for (let ch = 0; ch < targetChannels; ch++) {
+      const srcBuf = origChannels[ch];
+      const dest = planar.subarray(ch * takeFrames, (ch + 1) * takeFrames);
+
+      for (let f = 0; f < takeFrames; f++) {
+        const globalCutIdx = offset + f;
+        const gIdx = cutStartGlobalSample + globalCutIdx;
+        let orig = srcBuf[globalCutIdx] * originalVolume;
+
+        if (fadeFrames > 0) {
+          if (globalCutIdx < fadeFrames) {
+            orig *= 0.5 * (1 - Math.cos((Math.PI * globalCutIdx) / fadeFrames));
+          } else if (globalCutIdx >= actualTotalFrames - fadeFrames) {
+            const rem = actualTotalFrames - 1 - globalCutIdx;
+            orig *= 0.5 * (1 - Math.cos((Math.PI * rem) / fadeFrames));
+          }
+        }
+        orig *= getGlobalAudioFadeFactor(gIdx, totalExpectedAudioSamples, sampleRate, fadeEnabled);
+
+        if (bgmData && bgmVolume > 0) {
+          const bgmVal = sampleBgmAt(bgmData, ch, gIdx, totalExpectedAudioSamples) * bgmVolume;
+          dest[f] = softClip(orig + bgmVal);
+        } else {
+          dest[f] = softClip(orig);
+        }
+      }
+    }
+
+    const outData = new window.AudioData({
+      format: 'f32-planar',
+      sampleRate,
+      numberOfFrames: takeFrames,
+      numberOfChannels: targetChannels,
+      timestamp: runningUs,
+      data: planar,
+    });
+
+    while (audioEncoder.encodeQueueSize > 20) {
+      await sleep(5);
+    }
+    audioEncoder.encode(outData);
+    outData.close();
+
+    offset += takeFrames;
+    runningUs += Math.round((takeFrames / sampleRate) * 1_000_000);
   }
   return true;
 }
@@ -895,6 +990,10 @@ async function processAudioCutFast({
 async function processVideoCutFallback({
   cut,
   timelineOffsetUs,
+  totalTimelineSec,
+  aspectMode = '16:9',
+  titleOptions = null,
+  fadeEnabled = true,
   canvas,
   ctx,
   videoEncoder,
@@ -906,6 +1005,8 @@ async function processVideoCutFallback({
   signal,
   onFrameProgress,
 }) {
+  const speed = Math.max(1, Number(cut.speed) || 1);
+  const effectiveDuration = cut.duration / speed;
   const video = document.createElement('video');
   video.muted = true;
   video.playsInline = true;
@@ -917,13 +1018,13 @@ async function processVideoCutFallback({
     video.onerror = () => reject(new Error('폴백 비디오 로드 실패'));
   });
 
-  const totalFrames = Math.max(1, Math.round(cut.duration * fps));
+  const totalFrames = Math.max(1, Math.round(effectiveDuration * fps));
   let encodedCount = 0;
 
   try {
     for (let f = 0; f < totalFrames; f++) {
       throwIfAborted(signal);
-      const t = Math.min(cut.end, cut.start + f / fps);
+      const t = Math.min(cut.end, cut.start + (f / fps) * speed);
 
       await new Promise((resolve) => {
         const timer = setTimeout(resolve, 1500);
@@ -935,13 +1036,14 @@ async function processVideoCutFallback({
         video.currentTime = t;
       });
 
-      const contentRect = drawContain(
+      const contentRect = drawFrameForAspect(
         ctx,
         video,
         video.videoWidth || canvas.width,
         video.videoHeight || canvas.height,
         canvas.width,
-        canvas.height
+        canvas.height,
+        aspectMode
       );
 
       if (faceBlurEnabled && faceEngine?.ready) {
@@ -953,13 +1055,26 @@ async function processVideoCutFallback({
         );
       }
 
+      if (cut.manualBlurs?.length) {
+        drawManualBlurs(ctx, cut.manualBlurs, faceOptions);
+      }
+
+      const outTs = timelineOffsetUs + f * frameDurationUs;
+      const globalSec = outTs / 1_000_000;
+      if (titleOptions) {
+        drawTitleOverlay(ctx, globalSec, totalTimelineSec, titleOptions);
+      }
+      if (fadeEnabled) {
+        drawVideoFade(ctx, globalSec, totalTimelineSec, { enabled: true });
+      }
+
       while (videoEncoder.encodeQueueSize > 12) {
         throwIfAborted(signal);
         await sleep(10);
       }
 
       const outFrame = new window.VideoFrame(canvas, {
-        timestamp: timelineOffsetUs + f * frameDurationUs,
+        timestamp: outTs,
         duration: frameDurationUs,
       });
       videoEncoder.encode(outFrame, { keyFrame: f === 0 || f % 60 === 0 });
@@ -979,7 +1094,7 @@ async function processVideoCutFallback({
 }
 
 async function selectVideoEncoderConfig(outW, outH, hardwareAcceleration, fps, qualityPreset) {
-  const is1080Plus = outH >= 1080;
+  const is1080Plus = Math.min(outW, outH) >= 1080;
 
   // H.265 (HEVC) 우선 시도 옵션 — MP4 패키징용 format: 'hevc' 명시 필수
   if (qualityPreset === 'hevc') {
@@ -1055,6 +1170,11 @@ async function runExportPass({
   originalVolume,
   bgmVolume,
   totalExpectedAudioSamples,
+  totalTimelineSec,
+  aspectMode = '16:9',
+  audioDspOptions = null,
+  titleOptions = null,
+  fadeEnabled = true,
   hardwareAcceleration,
   forceFallbackVideo,
   fileHandle = null,
@@ -1180,6 +1300,10 @@ async function runExportPass({
             media,
             cut,
             timelineOffsetUs,
+            totalTimelineSec,
+            aspectMode,
+            titleOptions,
+            fadeEnabled,
             canvas,
             ctx,
             videoEncoder,
@@ -1208,6 +1332,10 @@ async function runExportPass({
         cutResult = await processVideoCutFallback({
           cut,
           timelineOffsetUs,
+          totalTimelineSec,
+          aspectMode,
+          titleOptions,
+          fadeEnabled,
           canvas,
           ctx,
           videoEncoder,
@@ -1227,11 +1355,29 @@ async function runExportPass({
       }
 
       if (enableAudio) {
+        const cutSpeed = Math.max(1, Number(cut.speed) || 1);
+        const effCutDur = cut.duration / cutSpeed;
         let audioEncoded = false;
         const cutDurUs =
-          cutResult.durationUs > 0 ? cutResult.durationUs : Math.round(cut.duration * 1_000_000);
+          cutResult.durationUs > 0 ? cutResult.durationUs : Math.round(effCutDur * 1_000_000);
 
-        if (media?.audio) {
+        // 배속(타임랩스) 컷은 원본 변조음 대신 BGM(또는 무음)으로 자연스럽게 채움
+        if (cutSpeed > 1) {
+          await processBgmOnlyCut({
+            bgmData,
+            bgmVolume,
+            targetDurationUs: cutDurUs,
+            timelineOffsetUs,
+            totalExpectedAudioSamples,
+            audioEncoder,
+            targetSampleRate: audioSampleRate,
+            targetChannels: audioChannels,
+            signal,
+          });
+          audioEncoded = true;
+        }
+
+        if (!audioEncoded && media?.audio) {
           audioEncoded = await processAudioCutFast({
             media,
             cut,
@@ -1242,6 +1388,8 @@ async function runExportPass({
             bgmData,
             originalVolume,
             bgmVolume,
+            audioDspOptions,
+            fadeEnabled,
             audioEncoder,
             targetSampleRate: audioSampleRate,
             targetChannels: audioChannels,
@@ -1271,6 +1419,8 @@ async function runExportPass({
               bgmData,
               originalVolume,
               bgmVolume,
+              audioDspOptions,
+              fadeEnabled,
               audioEncoder,
               targetSampleRate: audioSampleRate,
               targetChannels: audioChannels,
@@ -1279,8 +1429,8 @@ async function runExportPass({
           }
         }
 
-        // 본 영상 오디오가 아예 없는 무음 영상이면 BGM 단독 출력
-        if (!audioEncoded && bgmData) {
+        // 본 영상 오디오가 아예 없는 무음 영상이면 BGM 단독(또는 무음) 출력
+        if (!audioEncoded) {
           await processBgmOnlyCut({
             bgmData,
             bgmVolume,
@@ -1301,8 +1451,8 @@ async function runExportPass({
       }
 
       totalEncodedFrames += cutResult.encodedCount;
-      timelineOffsetUs +=
-        cutResult.durationUs > 0 ? cutResult.durationUs : Math.round(cut.duration * 1_000_000);
+      const fallbackDurUs = Math.round((cut.duration / Math.max(1, Number(cut.speed) || 1)) * 1_000_000);
+      timelineOffsetUs += cutResult.durationUs > 0 ? cutResult.durationUs : fallbackDurUs;
 
       // 조기 검증: 1번째 컷 완료 시점에서 인코더가 decoderConfig를 뱉지 못하면 97%까지 기다리지 않고 즉시 폴백 유도
       if (i === 0 && muxedVideoChunks > 0 && !receivedVideoDecoderConfig) {
@@ -1364,6 +1514,7 @@ export async function exportCutsToMp4({
   videos,
   cuts,
   resolution = '1080p',
+  aspectMode = '16:9',
   fps = DEFAULT_FPS,
   qualityPreset = 'h264-high',
   fileHandle = null,
@@ -1373,6 +1524,9 @@ export async function exportCutsToMp4({
   bgmFile = null,
   originalVolume = 1,
   bgmVolume = 0.35,
+  audioDspOptions = { enableHighpass: true, enableNormalize: true },
+  titleOptions = null,
+  fadeEnabled = true,
   signal,
   onProgress,
 }) {
@@ -1384,7 +1538,12 @@ export async function exportCutsToMp4({
   }
 
   // 출력 해상도 결정 (짝수 보장)
-  const { width: outW, height: outH } = computeOutputDimensions(videos, cuts, resolution);
+  const { width: outW, height: outH } = computeOutputDimensions(
+    videos,
+    cuts,
+    resolution,
+    aspectMode
+  );
 
   onProgress?.({ percent: 2, message: 'MP4 트랙 인덱스 분석 중...' });
 
@@ -1450,7 +1609,10 @@ export async function exportCutsToMp4({
     }
   }
 
-  const totalExpectedSec = cuts.reduce((sum, c) => sum + c.duration, 0);
+  const totalExpectedSec = cuts.reduce(
+    (sum, c) => sum + c.duration / Math.max(1, Number(c.speed) || 1),
+    0
+  );
   const totalExpectedAudioSamples = Math.round(totalExpectedSec * audioSampleRate);
 
   const baseParams = {
@@ -1469,6 +1631,11 @@ export async function exportCutsToMp4({
     originalVolume,
     bgmVolume,
     totalExpectedAudioSamples,
+    totalTimelineSec: totalExpectedSec,
+    aspectMode,
+    audioDspOptions,
+    titleOptions,
+    fadeEnabled,
     fileHandle,
     faceEngine,
     faceBlurEnabled,

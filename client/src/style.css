@@ -223,7 +223,7 @@ body {
 
 .target-buttons {
   display: grid;
-  grid-template-columns: repeat(4, 1fr);
+  grid-template-columns: repeat(3, 1fr);
   gap: 8px;
   margin-bottom: 12px;
 }
@@ -308,6 +308,43 @@ body {
   border-color: var(--accent);
 }
 
+.secondary-btn.active {
+  background: rgba(59, 130, 246, 0.22);
+  border-color: var(--accent);
+  color: #fff;
+}
+
+.option-col {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-bottom: 10px;
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+
+.text-input {
+  width: 100%;
+  background: var(--card);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 7px 9px;
+  font-size: 0.82rem;
+}
+
+.text-input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.thumb-actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  margin-top: 6px;
+}
+
 .status-text {
   margin-top: 8px;
   font-size: 0.78rem;
@@ -354,6 +391,11 @@ body {
   display: block;
   object-fit: contain;
   cursor: pointer;
+}
+
+#previewCanvas.drawing-blur {
+  cursor: crosshair;
+  touch-action: none;
 }
 
 .empty-overlay {
@@ -574,6 +616,42 @@ body {
   text-overflow: ellipsis;
 }
 
+.cut-thumb-wrap {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  background: #07080b;
+  border-radius: 6px;
+  overflow: hidden;
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  margin: 2px 0;
+}
+
+.cut-thumb {
+  width: 100%;
+  height: 100%;
+  display: block;
+  object-fit: cover;
+}
+
+.cut-thumb-tags {
+  position: absolute;
+  right: 4px;
+  bottom: 4px;
+  display: flex;
+  gap: 4px;
+}
+
+.cut-mini-tag {
+  background: rgba(10, 12, 18, 0.82);
+  color: #f8fafc;
+  font-size: 0.64rem;
+  font-weight: 700;
+  padding: 1px 5px;
+  border-radius: 4px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+}
+
 .cut-edit-bar {
   display: flex;
   justify-content: space-between;
@@ -621,4 +699,11 @@ body {
 .cut-mini-btn.danger:hover:not(:disabled) {
   border-color: var(--danger);
   color: var(--danger);
+}
+
+.cut-mini-btn.active {
+  background: rgba(59, 130, 246, 0.22);
+  border-color: var(--accent);
+  color: #93c5fd;
+  font-weight: 700;
 }

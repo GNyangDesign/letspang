@@ -49,6 +49,8 @@
           <section class="card">
             <h2>2. 목표 길이 & 말 끊김 회피</h2>
             <div class="target-buttons" id="targetButtons">
+              <button type="button" class="target-btn" data-minutes="0.75">45초</button>
+              <button type="button" class="target-btn" data-minutes="1">1분</button>
               <button type="button" class="target-btn active" data-minutes="3">3분</button>
               <button type="button" class="target-btn" data-minutes="5">5분</button>
               <button type="button" class="target-btn" data-minutes="7">7분</button>
@@ -132,7 +134,7 @@
           </section>
 
           <section class="card">
-            <h2>4. 배경음악 (BGM)</h2>
+            <h2>4. 배경음악 (BGM) & 오디오 보정</h2>
             <div class="bgm-actions">
               <label class="secondary-btn upload-label">
                 BGM 오디오 선택 (MP3/WAV/M4A)
@@ -148,6 +150,40 @@
             <div class="option-row">
               <label for="bgmVolRange">BGM 음량 (<span id="bgmVolVal">35</span>%)</label>
               <input id="bgmVolRange" type="range" min="0" max="100" step="5" value="35" />
+            </div>
+            <div class="option-row checkbox-row">
+              <label>
+                <input type="checkbox" id="audioNormalizeCheck" checked />
+                유튜브 기준 자동 음량 정규화 (-14 LUFS 근사)
+              </label>
+            </div>
+            <div class="option-row checkbox-row">
+              <label>
+                <input type="checkbox" id="audioHighpassCheck" checked />
+                바람/진동 저음 제거 필터 (110Hz 하이패스)
+              </label>
+            </div>
+          </section>
+
+          <section class="card">
+            <h2>5. 타이틀 · 썸네일 · 마무리 효과</h2>
+            <div class="option-col">
+              <label for="introTitleInput">인트로 제목 (시작 3초 · 썸네일 문구)</label>
+              <input id="introTitleInput" type="text" class="text-input" maxlength="60" placeholder="예: 수요일 저녁 전기자전거 배달" />
+            </div>
+            <div class="option-col">
+              <label for="bottomCaptionInput">하단 한 줄 메모 / 부제</label>
+              <input id="bottomCaptionInput" type="text" class="text-input" maxlength="80" placeholder="예: 풀페이스 헬멧을 구해야 하나..." />
+            </div>
+            <div class="option-row checkbox-row">
+              <label>
+                <input type="checkbox" id="videoFadeCheck" checked />
+                시작 페이드인(0.5초) · 엔딩 페이드아웃(1.5초)
+              </label>
+            </div>
+            <div class="thumb-actions">
+              <button type="button" id="saveCurrentThumbBtn" class="secondary-btn" disabled>🖼 현재 화면 썸네일</button>
+              <button type="button" id="saveBestThumbBtn" class="secondary-btn" disabled>✨ 베스트 컷 썸네일</button>
             </div>
           </section>
         </aside>
@@ -172,11 +208,17 @@
               <button type="button" id="playCutBtn" class="secondary-btn" disabled>▶ 선택 컷 재생</button>
               <button type="button" id="playAllBtn" class="secondary-btn" disabled>⏭ 전체 컷 연속 재생</button>
               <button type="button" id="pauseBtn" class="secondary-btn" disabled>⏸ 일시정지</button>
+              <button type="button" id="manualBlurModeBtn" class="secondary-btn" disabled title="프리뷰 화면을 드래그해 키패드/번호판/얼굴 수동 가림">🔲 수동 블러</button>
+              <button type="button" id="clearManualBlurBtn" class="icon-btn hidden" title="선택 컷의 수동 블러 전체 삭제">✕ 블러 초기화</button>
               <label class="mute-toggle">
                 <input type="checkbox" id="muteCheck" />
                 음소거
               </label>
               <div class="export-group">
+                <select id="exportAspectSelect" class="resolution-select" title="화면 비율">
+                  <option value="16:9" selected>16:9 가로</option>
+                  <option value="9:16">9:16 쇼츠</option>
+                </select>
                 <select id="exportResolutionSelect" class="resolution-select" title="출력 해상도">
                   <option value="1080p" selected>1080p</option>
                   <option value="720p">720p (초고속)</option>

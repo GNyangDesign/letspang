@@ -72,6 +72,7 @@ export class FacePrivacyEngine {
     this.lastVideoTime = -1;
     this.lastTileScan = null;
     this.lastMinConfidence = null;
+    this.lastAspectMode = null;
     this.lastExportFrameTimeMs = null;
     this.trackedFaces = [];
 
@@ -195,6 +196,7 @@ export class FacePrivacyEngine {
     this.lastExportFrameTimeMs = null;
     this.lastTileScan = null;
     this.lastMinConfidence = null;
+    this.lastAspectMode = null;
   }
 
   /**
@@ -750,15 +752,29 @@ export class FacePrivacyEngine {
   }
 
   /**
-   * 실시간 프리뷰용: <video> 프레임을 비율 유지(레터박스)로 캔버스에 그리고 얼굴 가림 합성
+   * 실시간 프리뷰용: <video> 프레임을 비율(16:9 contain / 9:16 cover)에 맞춰 캔버스에 그리고 얼굴 가림 합성
    */
   renderFrame(ctx, video, options = {}) {
     const w = ctx.canvas.width;
     const h = ctx.canvas.height;
     const vw = video.videoWidth || w;
     const vh = video.videoHeight || h;
+    const aspectMode = options.aspectMode || '16:9';
 
-    const rect = drawContain(ctx, video, vw, vh, w, h);
+    let rect;
+    if (aspectMode === '9:16') {
+      const scale = Math.max(w / Math.max(1, vw), h / Math.max(1, vh));
+      const cropW = w / scale;
+      const cropH = h / scale;
+      const sx = Math.max(0, (vw - cropW) / 2);
+      const sy = Math.max(0, (vh - cropH) / 2);
+      ctx.fillStyle = '#000000';
+      ctx.fillRect(0, 0, w, h);
+      ctx.drawImage(video, sx, sy, cropW, cropH, 0, 0, w, h);
+      rect = { x: 0, y: 0, width: w, height: h };
+    } else {
+      rect = drawContain(ctx, video, vw, vh, w, h);
+    }
 
     if (!this.ready || !this.detector) return;
     if (video.readyState < 2) return;
@@ -768,29 +784,39 @@ export class FacePrivacyEngine {
     if (
       video.currentTime !== this.lastVideoTime ||
       this.lastTileScan !== tileScan ||
-      this.lastMinConfidence !== minConfidence
+      this.lastMinConfidence !== minConfidence ||
+      this.lastAspectMode !== aspectMode
     ) {
       this.lastVideoTime = video.currentTime;
       this.lastTileScan = tileScan;
       this.lastMinConfidence = minConfidence;
+      this.lastAspectMode = aspectMode;
       const nowMs = performance.now();
+      const isCanvasSource = aspectMode === '9:16';
+      const detSource = isCanvasSource ? ctx.canvas : video;
+      const detW = isCanvasSource ? w : vw;
+      const detH = isCanvasSource ? h : vh;
+      const detRegion = isCanvasSource
+        ? { sx: 0, sy: 0, sw: w, sh: h }
+        : { sx: 0, sy: 0, sw: vw, sh: vh };
+
       const candidates = this._detectOnSource(
-        video,
-        vw,
-        vh,
+        detSource,
+        detW,
+        detH,
         rect,
         tileScan,
-        { sx: 0, sy: 0, sw: vw, sh: vh },
-        false,
+        detRegion,
+        isCanvasSource,
         minConfidence
       );
       const verified = this._filterAndVerifyCandidates(
         candidates,
-        video,
-        vw,
-        vh,
+        detSource,
+        detW,
+        detH,
         rect,
-        false,
+        isCanvasSource,
         minConfidence,
         nowMs
       );

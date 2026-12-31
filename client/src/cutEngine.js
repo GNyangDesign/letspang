@@ -1045,6 +1045,9 @@ export async function generateAutoCuts(videoItems, options) {
       start: Number(localStart.toFixed(2)),
       end: Number(localEnd.toFixed(2)),
       duration: Number((localEnd - localStart).toFixed(2)),
+      speed: 1,
+      manualBlurs: [],
+      thumbnail: null,
       snapped,
       motionScore: Number(p.finalScore.toFixed(2)),
       motionCode: badge.code,
@@ -1053,6 +1056,75 @@ export async function generateAutoCuts(videoItems, options) {
   }
 
   return cuts;
+}
+
+/**
+ * 각 컷의 중간 지점 프레임에서 160x90 경량 썸네일(JPEG DataURL) 추출
+ * 파일별 묶음 시크로 메모리·속도 최적화
+ */
+export async function generateCutThumbnails(cuts, onProgress) {
+  if (!cuts || cuts.length === 0) return;
+
+  const THUMB_W = 160;
+  const THUMB_H = 90;
+  const canvas = document.createElement('canvas');
+  canvas.width = THUMB_W;
+  canvas.height = THUMB_H;
+  const ctx = canvas.getContext('2d');
+
+  const video = document.createElement('video');
+  video.muted = true;
+  video.playsInline = true;
+  video.preload = 'auto';
+
+  const byFile = new Map();
+  cuts.forEach((c) => {
+    if (!byFile.has(c.fileIndex)) byFile.set(c.fileIndex, []);
+    byFile.get(c.fileIndex).push(c);
+  });
+
+  let done = 0;
+  const total = cuts.length;
+
+  for (const [, list] of byFile.entries()) {
+    list.sort((a, b) => (a.start + a.end) / 2 - (b.start + b.end) / 2);
+    try {
+      await waitForLoadedData(video, list[0].url);
+    } catch {
+      done += list.length;
+      continue;
+    }
+
+    const vw = video.videoWidth || THUMB_W;
+    const vh = video.videoHeight || THUMB_H;
+
+    for (const cut of list) {
+      done++;
+      if (done === 1 || done % 4 === 0 || done === total) {
+        onProgress?.(`컷 썸네일 생성 중 (${done}/${total})...`);
+      }
+      const mid = (cut.start + cut.end) / 2;
+      const ok = await seekVideo(video, mid, 1200);
+      if (!ok) continue;
+
+      ctx.fillStyle = '#07080b';
+      ctx.fillRect(0, 0, THUMB_W, THUMB_H);
+      const scale = Math.min(THUMB_W / vw, THUMB_H / vh);
+      const dw = Math.round(vw * scale);
+      const dh = Math.round(vh * scale);
+      const dx = Math.round((THUMB_W - dw) / 2);
+      const dy = Math.round((THUMB_H - dh) / 2);
+      ctx.drawImage(video, dx, dy, dw, dh);
+      try {
+        cut.thumbnail = canvas.toDataURL('image/jpeg', 0.65);
+      } catch {
+        cut.thumbnail = null;
+      }
+    }
+  }
+
+  video.removeAttribute('src');
+  video.load();
 }
 
 export function formatTime(sec) {
