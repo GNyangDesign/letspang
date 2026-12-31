@@ -21,11 +21,11 @@ const state = {
   faceStrength: 12,
   faceScale: 1.3,
   faceTileScan: true,
-  faceHoldMs: 250,
+  faceHoldMs: 750,
   bgmFile: null,
   bgmUrl: null,
   originalVolume: 1,
-  bgmVolume: 0.25,
+  bgmVolume: 0.35,
 };
 
 const faceEngine = new FacePrivacyEngine();

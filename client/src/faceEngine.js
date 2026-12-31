@@ -282,11 +282,14 @@ export class FacePrivacyEngine {
     const rawBoxes = [];
     const shortSide = Math.min(dstRect.width, dstRect.height);
     const minFacePx = Math.max(14, shortSide * 0.016);
+    // 추적 유지용 이중 임계값: 기존 트랙이 있으면 낮은 신뢰도(0.30)까지 후보 수집 후 기존 트랙 이어붙이기에만 사용
+    const collectMinScore =
+      this.trackedFaces.length > 0 ? Math.min(minConfidence, 0.3) : minConfidence;
 
     // 1) 전체 프레임 검출
     try {
       const fullResult = this.detector.detect(source);
-      const fullFilter = { minScore: minConfidence, minFacePx };
+      const fullFilter = { minScore: collectMinScore, minFacePx };
       if (isFullCanvasCoord) {
         this._collectMappedBoxes(fullResult, srcW, srcH, 1, 1, 0, 0, rawBoxes, fullFilter);
       } else {
@@ -324,7 +327,7 @@ export class FacePrivacyEngine {
 
       const maxTileDim = 384;
       const tileFilter = {
-        minScore: minConfidence,
+        minScore: collectMinScore,
         minFacePx,
         maxFacePx: shortSide * 0.42,
       };
@@ -472,10 +475,33 @@ export class FacePrivacyEngine {
   }
 
   /**
+   * 속도 예측 기반 기존 트랙 매칭 (빠른 이동·패닝 시 추적 끊김 방지)
+   */
+  _findMatchingTrack(target, nowMs, excludedTracks) {
+    let bestIdx = -1;
+    let bestDist = Infinity;
+
+    for (let t = 0; t < this.trackedFaces.length; t++) {
+      if (excludedTracks.has(t)) continue;
+      const tr = this.trackedFaces[t];
+      const dt = Math.min(120, Math.max(0, nowMs - tr.lastUpdateMs));
+      const predCx = tr.cx + tr.vx * dt * 0.5;
+      const predCy = tr.cy + tr.vy * dt * 0.5;
+      const dist = Math.hypot(predCx - target.cx, predCy - target.cy);
+      const maxGate = Math.max(tr.baseW, target.baseW, 75) * 1.8;
+      if (dist < maxGate && dist < bestDist) {
+        bestDist = dist;
+        bestIdx = t;
+      }
+    }
+
+    return bestIdx;
+  }
+
+  /**
    * 1차 후보 필터링 및 2차 정밀 검증
-   * - 고신뢰(>= 0.72): 즉시 통과
-   * - 기존 추적 트랙 인접 & 최근 검증됨: 재검증 생략(속도 유지)
-   * - 애매한 신규/주기 만료 후보: 최대 6개/프레임 2차 확대 크롭 검증
+   * - 기존 추적 트랙 매칭: 강제 재검증 제거 + 낮은 신뢰도(0.30)까지 계속 유지(컷 내 깜빡임 원천 차단)
+   * - 신규 후보: 민감도 임계값(minConfidence) 이상만 허용, 고신뢰(>= 0.72) 즉시 통과, 애매한 구간은 2차 확대 크롭 검증
    */
   _filterAndVerifyCandidates(
     candidates,
@@ -484,11 +510,11 @@ export class FacePrivacyEngine {
     srcH,
     dstRect,
     isFullCanvasCoord,
-    minConfidence
+    minConfidence,
+    nowMs
   ) {
     const HIGH_CONF_IMMEDIATE = 0.72;
     const MAX_VERIFIES_PER_FRAME = 6;
-    const REVERIFY_INTERVAL = 12;
 
     const sorted = [...candidates].sort((a, b) => b.score - a.score);
     const accepted = [];
@@ -496,46 +522,32 @@ export class FacePrivacyEngine {
     let verifyCount = 0;
 
     for (const cand of sorted) {
-      // 기존 트랙 매칭 확인 (재검증 주기 관리용)
-      let matchedTrackIdx = -1;
-      let bestDist = Infinity;
-      for (let t = 0; t < this.trackedFaces.length; t++) {
-        if (usedTracks.has(t)) continue;
-        const tr = this.trackedFaces[t];
-        const dist = Math.hypot(tr.cx - cand.cx, tr.cy - cand.cy);
-        const maxGate = Math.max(tr.baseW, cand.baseW, 60) * 1.4;
-        if (dist < maxGate && dist < bestDist) {
-          bestDist = dist;
-          matchedTrackIdx = t;
-        }
-      }
+      const matchedTrackIdx = this._findMatchingTrack(cand, nowMs, usedTracks);
 
-      if (cand.score >= HIGH_CONF_IMMEDIATE) {
-        if (matchedTrackIdx >= 0) usedTracks.add(matchedTrackIdx);
-        accepted.push({ ...cand, freshlyVerified: true });
+      // 이미 확정된 기존 트랙과 이어지면 강제 재검증 없이 즉시 신뢰·유지
+      if (matchedTrackIdx >= 0) {
+        usedTracks.add(matchedTrackIdx);
+        accepted.push(cand);
         continue;
       }
 
-      if (matchedTrackIdx >= 0) {
-        const tr = this.trackedFaces[matchedTrackIdx];
-        if ((tr.framesSinceVerify ?? 0) < REVERIFY_INTERVAL) {
-          usedTracks.add(matchedTrackIdx);
-          accepted.push({ ...cand, freshlyVerified: false });
-          continue;
-        }
+      // 신규 얼굴 진입은 기존 민감도 기준(minConfidence) 이상만 허용
+      if (cand.score < minConfidence) continue;
+
+      if (cand.score >= HIGH_CONF_IMMEDIATE) {
+        accepted.push(cand);
+        continue;
       }
 
       if (this.verifier) {
         if (verifyCount < MAX_VERIFIES_PER_FRAME) {
           verifyCount++;
           if (this._verifyCandidateCrop(source, srcW, srcH, dstRect, isFullCanvasCoord, cand)) {
-            if (matchedTrackIdx >= 0) usedTracks.add(matchedTrackIdx);
-            accepted.push({ ...cand, freshlyVerified: true });
+            accepted.push(cand);
           }
         }
       } else if (cand.score >= Math.max(0.55, minConfidence + 0.1)) {
-        if (matchedTrackIdx >= 0) usedTracks.add(matchedTrackIdx);
-        accepted.push({ ...cand, freshlyVerified: true });
+        accepted.push(cand);
       }
     }
 
@@ -543,26 +555,15 @@ export class FacePrivacyEngine {
   }
 
   /**
-   * 시간축 스무딩(EMA) + 검증 완료 트랙 즉시 표시 + 미검출 시 holdMs 유지
+   * 시간축 스무딩(EMA) + 속도 예측 매칭 + 감속 유지(Hold-over) + 페이드아웃
+   * holdMs < 0 이면 같은 컷 끝까지 유지(화면 밖 이탈 시 종료)
    */
-  _updateTrackedFaces(detections, nowMs, holdMs) {
+  _updateTrackedFaces(detections, nowMs, holdMs, boundsRect = null) {
     const matchedTracks = new Set();
     const alpha = 0.65;
 
     for (const det of detections) {
-      let bestIdx = -1;
-      let bestDist = Infinity;
-
-      for (let t = 0; t < this.trackedFaces.length; t++) {
-        if (matchedTracks.has(t)) continue;
-        const tr = this.trackedFaces[t];
-        const dist = Math.hypot(tr.cx - det.cx, tr.cy - det.cy);
-        const maxGate = Math.max(tr.baseW, det.baseW, 60) * 1.4;
-        if (dist < maxGate && dist < bestDist) {
-          bestDist = dist;
-          bestIdx = t;
-        }
-      }
+      const bestIdx = this._findMatchingTrack(det, nowMs, matchedTracks);
 
       if (bestIdx >= 0) {
         matchedTracks.add(bestIdx);
@@ -575,7 +576,7 @@ export class FacePrivacyEngine {
         tr.baseW = tr.baseW * (1 - alpha) + det.baseW * alpha;
         tr.baseH = tr.baseH * (1 - alpha) + det.baseH * alpha;
         tr.score = det.score;
-        tr.framesSinceVerify = det.freshlyVerified ? 0 : (tr.framesSinceVerify ?? 0) + 1;
+        tr.opacity = 1;
         tr.lastSeenMs = nowMs;
         tr.lastUpdateMs = nowMs;
       } else {
@@ -583,7 +584,7 @@ export class FacePrivacyEngine {
           ...det,
           vx: 0,
           vy: 0,
-          framesSinceVerify: 0,
+          opacity: 1,
           lastSeenMs: nowMs,
           lastUpdateMs: nowMs,
         });
@@ -591,6 +592,7 @@ export class FacePrivacyEngine {
       }
     }
 
+    const holdForever = holdMs < 0;
     const nextTracks = [];
     for (let t = 0; t < this.trackedFaces.length; t++) {
       const tr = this.trackedFaces[t];
@@ -599,11 +601,36 @@ export class FacePrivacyEngine {
         continue;
       }
       const elapsed = nowMs - tr.lastSeenMs;
-      if (holdMs > 0 && elapsed <= holdMs) {
-        const dt = Math.min(40, nowMs - tr.lastUpdateMs);
-        tr.cx += tr.vx * dt * 0.6;
-        tr.cy += tr.vy * dt * 0.6;
+      if (holdForever || (holdMs > 0 && elapsed <= holdMs)) {
+        const dt = Math.min(40, Math.max(0, nowMs - tr.lastUpdateMs));
+        tr.cx += tr.vx * dt * 0.45;
+        tr.cy += tr.vy * dt * 0.45;
+        // 감속 처리해 미검출 동안 블러가 엉뚱한 위치로 흘러가지 않도록 억제
+        tr.vx *= 0.85;
+        tr.vy *= 0.85;
         tr.lastUpdateMs = nowMs;
+
+        // 화면 밖으로 완전히 빠져나간 트랙만 종료
+        if (
+          boundsRect &&
+          (tr.cx < boundsRect.x - tr.baseW * 0.4 ||
+            tr.cx > boundsRect.x + boundsRect.width + tr.baseW * 0.4 ||
+            tr.cy < boundsRect.y - tr.baseH * 0.4 ||
+            tr.cy > boundsRect.y + boundsRect.height + tr.baseH * 0.4)
+        ) {
+          continue;
+        }
+
+        if (holdForever) {
+          tr.opacity = 1;
+        } else {
+          const fadeWindow = Math.min(200, holdMs * 0.35);
+          const remaining = holdMs - elapsed;
+          tr.opacity =
+            fadeWindow > 0 && remaining < fadeWindow
+              ? Math.max(0.05, remaining / fadeWindow)
+              : 1;
+        }
         nextTracks.push(tr);
       }
     }
@@ -644,6 +671,7 @@ export class FacePrivacyEngine {
         tmpCtx.drawImage(ctx.canvas, x0, y0, patchW, patchH, 0, 0, mw, mh);
 
         ctx.save();
+        ctx.globalAlpha = Number.isFinite(f.opacity) ? f.opacity : 1;
         ctx.beginPath();
         ctx.ellipse(f.cx, f.cy, rx, ry, 0, 0, Math.PI * 2);
         ctx.clip();
@@ -714,7 +742,10 @@ export class FacePrivacyEngine {
       fxCtx.restore();
       fxCtx.restore();
 
+      ctx.save();
+      ctx.globalAlpha = Number.isFinite(f.opacity) ? f.opacity : 1;
       ctx.drawImage(fxCanvas, x0, y0);
+      ctx.restore();
     }
   }
 
@@ -742,6 +773,7 @@ export class FacePrivacyEngine {
       this.lastVideoTime = video.currentTime;
       this.lastTileScan = tileScan;
       this.lastMinConfidence = minConfidence;
+      const nowMs = performance.now();
       const candidates = this._detectOnSource(
         video,
         vw,
@@ -759,9 +791,10 @@ export class FacePrivacyEngine {
         vh,
         rect,
         false,
-        minConfidence
+        minConfidence,
+        nowMs
       );
-      this._updateTrackedFaces(verified, performance.now(), options.holdMs ?? 250);
+      this._updateTrackedFaces(verified, nowMs, options.holdMs ?? 750, rect);
     }
 
     this._drawPrivacyEffects(ctx, this.trackedFaces, options);
@@ -805,9 +838,10 @@ export class FacePrivacyEngine {
       ch,
       rect,
       true,
-      minConfidence
+      minConfidence,
+      trackNowMs
     );
-    this._updateTrackedFaces(verified, trackNowMs, options.holdMs ?? 250);
+    this._updateTrackedFaces(verified, trackNowMs, options.holdMs ?? 750, rect);
     this._drawPrivacyEffects(ctx, this.trackedFaces, options);
   }
 }

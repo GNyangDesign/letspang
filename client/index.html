@@ -122,9 +122,10 @@
               <label for="faceHoldSelect">깜빡임 완화 유지</label>
               <select id="faceHoldSelect">
                 <option value="0">끔 (0초)</option>
-                <option value="150">약하게 (0.15초)</option>
-                <option value="250" selected>보통 (0.25초)</option>
-                <option value="400">길게 (0.40초)</option>
+                <option value="300">짧게 (0.30초)</option>
+                <option value="750" selected>보통 (0.75초 · 권장)</option>
+                <option value="1500">길게 (1.50초)</option>
+                <option value="-1">컷 끝까지 유지 (강력)</option>
               </select>
             </div>
             <div id="faceEngineStatus" class="status-text">얼굴 검출 모델 대기 중...</div>
@@ -145,8 +146,8 @@
               <input id="originalVolRange" type="range" min="0" max="100" step="5" value="100" />
             </div>
             <div class="option-row">
-              <label for="bgmVolRange">BGM 음량 (<span id="bgmVolVal">25</span>%)</label>
-              <input id="bgmVolRange" type="range" min="0" max="100" step="5" value="25" />
+              <label for="bgmVolRange">BGM 음량 (<span id="bgmVolVal">35</span>%)</label>
+              <input id="bgmVolRange" type="range" min="0" max="100" step="5" value="35" />
             </div>
           </section>
         </aside>
