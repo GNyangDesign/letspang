@@ -273,6 +273,35 @@ body {
   cursor: pointer;
 }
 
+.analyze-actions {
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+}
+
+.analyze-actions .primary-btn {
+  flex: 1;
+  min-width: 0;
+}
+
+.analyze-actions .cancel-btn {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.restore-backup-btn {
+  width: 100%;
+  margin-top: 8px;
+  border-color: rgba(245, 158, 11, 0.45);
+  color: #fcd34d;
+  background: rgba(245, 158, 11, 0.1);
+}
+
+.restore-backup-btn:hover:not(:disabled) {
+  border-color: var(--warning);
+  background: rgba(245, 158, 11, 0.18);
+}
+
 .primary-btn {
   width: 100%;
   padding: 10px 14px;

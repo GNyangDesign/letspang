@@ -151,8 +151,22 @@ export function loadVideoMetadata(file) {
 const PROBE_W = 96;
 const PROBE_H = 54;
 
-function seekVideo(video, timeSec, timeoutMs = 1500) {
+function createAbortError() {
+  const err = new Error('자동 컷 계산이 중단되었습니다.');
+  err.name = 'AbortError';
+  return err;
+}
+
+function checkAborted(signal) {
+  if (signal?.aborted) throw createAbortError();
+}
+
+function seekVideo(video, timeSec, timeoutMs = 1500, signal = null) {
   return new Promise((resolve) => {
+    if (signal?.aborted) {
+      resolve(false);
+      return;
+    }
     const clamped = Math.max(0, Math.min(video.duration || timeSec, timeSec));
     if (Math.abs(video.currentTime - clamped) < 0.03 && video.readyState >= 2) {
       resolve(true);
@@ -166,34 +180,46 @@ function seekVideo(video, timeSec, timeoutMs = 1500) {
       clearTimeout(timer);
       video.removeEventListener('seeked', onSeeked);
       video.removeEventListener('error', onErr);
+      signal?.removeEventListener('abort', onAbort);
       resolve(ok);
     };
 
     const onSeeked = () => finish(true);
     const onErr = () => finish(false);
+    const onAbort = () => finish(false);
     const timer = setTimeout(() => finish(false), timeoutMs);
 
     video.addEventListener('seeked', onSeeked, { once: true });
     video.addEventListener('error', onErr, { once: true });
+    signal?.addEventListener('abort', onAbort, { once: true });
     video.currentTime = clamped;
   });
 }
 
-async function waitForLoadedData(video, url) {
+async function waitForLoadedData(video, url, signal = null) {
+  if (signal?.aborted) throw createAbortError();
   return new Promise((resolve, reject) => {
-    video.src = url;
-    const onLoaded = () => {
+    const cleanup = () => {
       video.removeEventListener('loadeddata', onLoaded);
       video.removeEventListener('error', onErr);
+      signal?.removeEventListener('abort', onAbort);
+    };
+    const onLoaded = () => {
+      cleanup();
       resolve();
     };
     const onErr = () => {
-      video.removeEventListener('loadeddata', onLoaded);
-      video.removeEventListener('error', onErr);
+      cleanup();
       reject(new Error('비디오 로드 실패'));
     };
+    const onAbort = () => {
+      cleanup();
+      reject(createAbortError());
+    };
+    video.src = url;
     video.addEventListener('loadeddata', onLoaded, { once: true });
     video.addEventListener('error', onErr, { once: true });
+    signal?.addEventListener('abort', onAbort, { once: true });
     video.load();
   });
 }
@@ -320,7 +346,7 @@ function compareSignatures(sigA, sigB) {
 /**
  * 모든 후보 지점(파일별 묶음 시크)의 시각 품질 지표를 일괄 측정
  */
-async function analyzeAllProbesVisually(allProbes, onProgress) {
+async function analyzeAllProbesVisually(allProbes, onProgress, signal = null) {
   const canvas = document.createElement('canvas');
   canvas.width = PROBE_W;
   canvas.height = PROBE_H;
@@ -340,46 +366,53 @@ async function analyzeAllProbesVisually(allProbes, onProgress) {
   let done = 0;
   const total = allProbes.length;
 
-  for (const [, list] of byFile.entries()) {
-    // 시간순 정렬해 디코더 시크 효율 극대화
-    list.sort((a, b) => a.localCenter - b.localCenter);
-    try {
-      await waitForLoadedData(video, list[0].url);
-    } catch {
-      done += list.length;
-      continue;
-    }
-
-    for (const probe of list) {
-      done++;
-      if (done === 1 || done % 3 === 0 || done === total) {
-        onProgress?.(`영상 장면 정밀 탐색 중 (${done}/${total} 지점 · ${probe.fileName})...`);
+  try {
+    for (const [, list] of byFile.entries()) {
+      checkAborted(signal);
+      // 시간순 정렬해 디코더 시크 효율 극대화
+      list.sort((a, b) => a.localCenter - b.localCenter);
+      try {
+        await waitForLoadedData(video, list[0].url, signal);
+      } catch (err) {
+        if (err?.name === 'AbortError') throw err;
+        done += list.length;
+        continue;
       }
 
-      const t1 = Math.max(0, probe.localCenter - 0.4);
-      const t2 = Math.min(Math.max(0, probe.fileDuration - 0.1), t1 + 0.8);
+      for (const probe of list) {
+        checkAborted(signal);
+        done++;
+        if (done === 1 || done % 3 === 0 || done === total) {
+          onProgress?.(`영상 장면 정밀 탐색 중 (${done}/${total} 지점 · ${probe.fileName})...`);
+        }
 
-      const ok1 = await seekVideo(video, t1);
-      if (!ok1) continue;
-      ctx.drawImage(video, 0, 0, PROBE_W, PROBE_H);
-      const f1 = ctx.getImageData(0, 0, PROBE_W, PROBE_H).data;
+        const t1 = Math.max(0, probe.localCenter - 0.4);
+        const t2 = Math.min(Math.max(0, probe.fileDuration - 0.1), t1 + 0.8);
 
-      const ok2 = await seekVideo(video, t2);
-      if (!ok2) continue;
-      ctx.drawImage(video, 0, 0, PROBE_W, PROBE_H);
-      const f2 = ctx.getImageData(0, 0, PROBE_W, PROBE_H).data;
+        const ok1 = await seekVideo(video, t1, 1500, signal);
+        checkAborted(signal);
+        if (!ok1) continue;
+        ctx.drawImage(video, 0, 0, PROBE_W, PROBE_H);
+        const f1 = ctx.getImageData(0, 0, PROBE_W, PROBE_H).data;
 
-      const metrics = evaluateFramePair(f1, f2);
-      probe.rawMotion = metrics.rawMotion;
-      probe.optimalMotion = metrics.optimalMotion;
-      probe.sharpness = metrics.sharpness;
-      probe.visualRichness = metrics.visualRichness;
-      probe.signature = metrics.signature;
+        const ok2 = await seekVideo(video, t2, 1500, signal);
+        checkAborted(signal);
+        if (!ok2) continue;
+        ctx.drawImage(video, 0, 0, PROBE_W, PROBE_H);
+        const f2 = ctx.getImageData(0, 0, PROBE_W, PROBE_H).data;
+
+        const metrics = evaluateFramePair(f1, f2);
+        probe.rawMotion = metrics.rawMotion;
+        probe.optimalMotion = metrics.optimalMotion;
+        probe.sharpness = metrics.sharpness;
+        probe.visualRichness = metrics.visualRichness;
+        probe.signature = metrics.signature;
+      }
     }
+  } finally {
+    video.removeAttribute('src');
+    video.load();
   }
-
-  video.removeAttribute('src');
-  video.load();
 }
 
 /* =========================================================
@@ -440,7 +473,7 @@ class LargeMp4AudioScanner {
     this.baseCts = 0;
   }
 
-  async init() {
+  async init(signal = null) {
     if (!this.file.name.toLowerCase().match(/\.(mp4|mov|m4v)$/)) return false;
 
     const mp4 = createMP4File();
@@ -452,7 +485,7 @@ class LargeMp4AudioScanner {
     mp4.onError = () => {};
 
     try {
-      await feedMp4MoovToBox(this.file, mp4);
+      await feedMp4MoovToBox(this.file, mp4, signal);
 
       if (!readyInfo || !readyInfo.audioTracks?.length) return false;
 
@@ -490,13 +523,15 @@ class LargeMp4AudioScanner {
       this.baseCts = trak.samples[0]?.cts || 0;
       this.ready = true;
       return true;
-    } catch {
+    } catch (err) {
+      if (err?.name === 'AbortError') throw err;
       return false;
     }
   }
 
-  async _decodeWindowFrames(centerSec, radiusSec) {
+  async _decodeWindowFrames(centerSec, radiusSec, signal = null) {
     if (!this.ready || this.samples.length === 0) return [];
+    checkAborted(signal);
 
     const startTs = this.baseCts + Math.max(0, centerSec - radiusSec) * this.timescale;
     const endTs = this.baseCts + (centerSec + radiusSec) * this.timescale;
@@ -516,6 +551,7 @@ class LargeMp4AudioScanner {
     const readBatched = async (onSample) => {
       let i = 0;
       while (i < targetSamples.length) {
+        checkAborted(signal);
         let batchEnd = i;
         let minOff = targetSamples[i].offset;
         let maxOff = targetSamples[i].offset + targetSamples[i].size;
@@ -599,12 +635,13 @@ class LargeMp4AudioScanner {
       });
       await decoder.flush();
       decoder.close();
-    } catch {
+    } catch (err) {
       try {
         decoder.close();
       } catch {
         // ignore
       }
+      if (err?.name === 'AbortError') throw err;
       return [];
     }
 
@@ -615,8 +652,8 @@ class LargeMp4AudioScanner {
    * 후보 지점의 오디오 활력(변동성 + 적정 에너지) 점수 (0~1)
    * 일정한 소음(바람/엔진)보다 대화·현장 이벤트 변화가 있는 구간에 높은 점수
    */
-  async measureAudioDynamics(centerSec, radiusSec = 0.9) {
-    const frames = await this._decodeWindowFrames(centerSec, radiusSec);
+  async measureAudioDynamics(centerSec, radiusSec = 0.9, signal = null) {
+    const frames = await this._decodeWindowFrames(centerSec, radiusSec, signal);
     if (frames.length === 0) return 0.5;
 
     const rmsList = [];
@@ -646,8 +683,8 @@ class LargeMp4AudioScanner {
   /**
    * centerSec 전후 searchRadiusSec 구간에서 RMS 볼륨이 가장 낮은 지점(초) 반환
    */
-  async findQuietestPoint(centerSec, searchRadiusSec = 1.6) {
-    const frames = await this._decodeWindowFrames(centerSec, searchRadiusSec);
+  async findQuietestPoint(centerSec, searchRadiusSec = 1.6, signal = null) {
+    const frames = await this._decodeWindowFrames(centerSec, searchRadiusSec, signal);
     if (frames.length === 0) return null;
 
     let minRms = Infinity;
@@ -681,18 +718,21 @@ class LargeMp4AudioScanner {
   }
 }
 
-async function tryDecodeAudioFallback(file) {
+async function tryDecodeAudioFallback(file, signal = null) {
   const MAX_DIRECT_DECODE_BYTES = 150 * 1024 * 1024;
   if (file.size > MAX_DIRECT_DECODE_BYTES) return null;
 
   try {
+    checkAborted(signal);
     const arrayBuffer = await file.arrayBuffer();
+    checkAborted(signal);
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
     const ctx = new AudioCtx();
     const audioBuffer = await ctx.decodeAudioData(arrayBuffer);
     await ctx.close();
     return audioBuffer;
-  } catch {
+  } catch (err) {
+    if (err?.name === 'AbortError') throw err;
     return null;
   }
 }
@@ -824,8 +864,11 @@ export async function generateAutoCuts(videoItems, options) {
     rhythmPreset = 'bourne',
     enableMotionWeight = true,
     enableSilenceSnap = true,
+    signal = null,
     onProgress,
   } = options;
+
+  checkAborted(signal);
 
   const preset = RHYTHM_PRESETS[rhythmPreset] || RHYTHM_PRESETS.bourne;
   const totalSourceDuration = videoItems.reduce((acc, v) => acc + v.duration, 0);
@@ -894,7 +937,7 @@ export async function generateAutoCuts(videoItems, options) {
 
   // 2) 영상 시각 품질 4지표 일괄 분석 (적정 움직임 · 선명도 · 색감/노출 · 구도 시그니처)
   if (enableMotionWeight) {
-    await analyzeAllProbesVisually(allProbes, onProgress);
+    await analyzeAllProbesVisually(allProbes, onProgress, signal);
   }
 
   // 3) 오디오 스캐너 준비 (활력 채점 + 말 끊김 회피 스냅)
@@ -903,13 +946,14 @@ export async function generateAutoCuts(videoItems, options) {
 
   if (enableSilenceSnap || enableMotionWeight) {
     for (let i = 0; i < videoItems.length; i++) {
+      checkAborted(signal);
       onProgress?.(`오디오 인덱스 준비 중 (${i + 1}/${videoItems.length}): ${videoItems[i].file.name}`);
       const scanner = new LargeMp4AudioScanner(videoItems[i].file);
-      const ok = await scanner.init();
+      const ok = await scanner.init(signal);
       if (ok) {
         mp4Scanners.set(i, scanner);
       } else {
-        const buf = await tryDecodeAudioFallback(videoItems[i].file);
+        const buf = await tryDecodeAudioFallback(videoItems[i].file, signal);
         if (buf) fallbackBuffers.set(i, buf);
       }
     }
@@ -920,6 +964,7 @@ export async function generateAutoCuts(videoItems, options) {
   let prevSignature = null;
 
   for (let i = 0; i < buckets.length; i++) {
+    checkAborted(signal);
     onProgress?.(`베스트 컷 선별 중 (${i + 1}/${buckets.length} 구간)...`);
     const bucketProbes = buckets[i];
 
@@ -931,9 +976,10 @@ export async function generateAutoCuts(videoItems, options) {
     const topForAudio = bucketProbes.slice(0, 3);
 
     for (const p of topForAudio) {
+      checkAborted(signal);
       const scanner = mp4Scanners.get(p.fileIndex);
       if (scanner) {
-        p.audioDynamics = await scanner.measureAudioDynamics(p.localCenter, 0.9);
+        p.audioDynamics = await scanner.measureAudioDynamics(p.localCenter, 0.9, signal);
       } else {
         const buf = fallbackBuffers.get(p.fileIndex);
         if (buf) p.audioDynamics = measureAudioDynamicsFromBuffer(buf, p.localCenter, 0.9);
@@ -990,6 +1036,7 @@ export async function generateAutoCuts(videoItems, options) {
   // 6) 최종 컷 구간 산출 + 경계 말 끊김 회피(무음 스냅)
   const cuts = [];
   for (let i = 0; i < selectedProbes.length; i++) {
+    checkAborted(signal);
     const p = selectedProbes[i];
     const desiredLen = targetLengths[i];
 
@@ -1012,8 +1059,8 @@ export async function generateAutoCuts(videoItems, options) {
 
       const scanner = mp4Scanners.get(p.fileIndex);
       if (scanner) {
-        snappedStart = await scanner.findQuietestPoint(localStart, snapRadius);
-        snappedEnd = await scanner.findQuietestPoint(localEnd, snapRadius);
+        snappedStart = await scanner.findQuietestPoint(localStart, snapRadius, signal);
+        snappedEnd = await scanner.findQuietestPoint(localEnd, snapRadius, signal);
       } else {
         const audioBuf = fallbackBuffers.get(p.fileIndex);
         if (audioBuf) {
@@ -1063,8 +1110,9 @@ export async function generateAutoCuts(videoItems, options) {
  * 각 컷의 중간 지점 프레임에서 160x90 경량 썸네일(JPEG DataURL) 추출
  * 파일별 묶음 시크로 메모리·속도 최적화
  */
-export async function generateCutThumbnails(cuts, onProgress) {
+export async function generateCutThumbnails(cuts, onProgress, signal = null) {
   if (!cuts || cuts.length === 0) return;
+  checkAborted(signal);
 
   const THUMB_W = 160;
   const THUMB_H = 90;
@@ -1087,45 +1135,51 @@ export async function generateCutThumbnails(cuts, onProgress) {
   let done = 0;
   const total = cuts.length;
 
-  for (const [, list] of byFile.entries()) {
-    list.sort((a, b) => (a.start + a.end) / 2 - (b.start + b.end) / 2);
-    try {
-      await waitForLoadedData(video, list[0].url);
-    } catch {
-      done += list.length;
-      continue;
-    }
-
-    const vw = video.videoWidth || THUMB_W;
-    const vh = video.videoHeight || THUMB_H;
-
-    for (const cut of list) {
-      done++;
-      if (done === 1 || done % 4 === 0 || done === total) {
-        onProgress?.(`컷 썸네일 생성 중 (${done}/${total})...`);
-      }
-      const mid = (cut.start + cut.end) / 2;
-      const ok = await seekVideo(video, mid, 1200);
-      if (!ok) continue;
-
-      ctx.fillStyle = '#07080b';
-      ctx.fillRect(0, 0, THUMB_W, THUMB_H);
-      const scale = Math.min(THUMB_W / vw, THUMB_H / vh);
-      const dw = Math.round(vw * scale);
-      const dh = Math.round(vh * scale);
-      const dx = Math.round((THUMB_W - dw) / 2);
-      const dy = Math.round((THUMB_H - dh) / 2);
-      ctx.drawImage(video, dx, dy, dw, dh);
+  try {
+    for (const [, list] of byFile.entries()) {
+      checkAborted(signal);
+      list.sort((a, b) => (a.start + a.end) / 2 - (b.start + b.end) / 2);
       try {
-        cut.thumbnail = canvas.toDataURL('image/jpeg', 0.65);
-      } catch {
-        cut.thumbnail = null;
+        await waitForLoadedData(video, list[0].url, signal);
+      } catch (err) {
+        if (err?.name === 'AbortError') throw err;
+        done += list.length;
+        continue;
+      }
+
+      const vw = video.videoWidth || THUMB_W;
+      const vh = video.videoHeight || THUMB_H;
+
+      for (const cut of list) {
+        checkAborted(signal);
+        done++;
+        if (done === 1 || done % 4 === 0 || done === total) {
+          onProgress?.(`컷 썸네일 생성 중 (${done}/${total})...`);
+        }
+        const mid = (cut.start + cut.end) / 2;
+        const ok = await seekVideo(video, mid, 1200, signal);
+        checkAborted(signal);
+        if (!ok) continue;
+
+        ctx.fillStyle = '#07080b';
+        ctx.fillRect(0, 0, THUMB_W, THUMB_H);
+        const scale = Math.min(THUMB_W / vw, THUMB_H / vh);
+        const dw = Math.round(vw * scale);
+        const dh = Math.round(vh * scale);
+        const dx = Math.round((THUMB_W - dw) / 2);
+        const dy = Math.round((THUMB_H - dh) / 2);
+        ctx.drawImage(video, dx, dy, dw, dh);
+        try {
+          cut.thumbnail = canvas.toDataURL('image/jpeg', 0.65);
+        } catch {
+          cut.thumbnail = null;
+        }
       }
     }
+  } finally {
+    video.removeAttribute('src');
+    video.load();
   }
-
-  video.removeAttribute('src');
-  video.load();
 }
 
 export function formatTime(sec) {

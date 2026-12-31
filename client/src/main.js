@@ -48,6 +48,7 @@ const state = {
   manualBlurMode: false,
   dragBlurRect: null,
   bestCutRankIdx: 0,
+  cutsBackup: null,
 };
 
 const faceEngine = new FacePrivacyEngine();
@@ -65,6 +66,8 @@ const rhythmPresetSelect = document.getElementById('rhythmPresetSelect');
 const motionWeightCheck = document.getElementById('motionWeightCheck');
 const silenceSnapCheck = document.getElementById('silenceSnapCheck');
 const analyzeBtn = document.getElementById('analyzeBtn');
+const cancelAnalyzeBtn = document.getElementById('cancelAnalyzeBtn');
+const restoreBackupBtn = document.getElementById('restoreBackupBtn');
 const analyzeStatus = document.getElementById('analyzeStatus');
 
 const faceBlurCheck = document.getElementById('faceBlurCheck');
@@ -130,6 +133,7 @@ const exportProgressFill = document.getElementById('exportProgressFill');
 const exportProgressMsg = document.getElementById('exportProgressMsg');
 const exportProgressPct = document.getElementById('exportProgressPct');
 
+let analyzeAbortController = null;
 let exportAbortController = null;
 
 const cutSummary = document.getElementById('cutSummary');
@@ -216,6 +220,7 @@ function isVideoFile(file) {
 
 // 파일 추가 처리
 async function handleFiles(fileList) {
+  if (analyzeAbortController || exportAbortController) return;
   if (!fileList || fileList.length === 0) return;
   const files = Array.from(fileList).filter(isVideoFile);
   if (files.length === 0) {
@@ -360,7 +365,8 @@ function renderFileList() {
   fileSummary.classList.remove('hidden');
   fileCount.textContent = String(state.videos.length);
   totalDurationEl.textContent = formatTime(totalSec);
-  analyzeBtn.disabled = false;
+  analyzeBtn.disabled =
+    state.videos.length === 0 || Boolean(analyzeAbortController) || Boolean(exportAbortController);
 
   state.videos.forEach((v, idx) => {
     const li = document.createElement('li');
@@ -408,7 +414,7 @@ function renderFileList() {
 }
 
 fileListEl.addEventListener('click', (e) => {
-  if (exportAbortController) return;
+  if (analyzeAbortController || exportAbortController) return;
   const btn = e.target.closest('button[data-act]');
   if (!btn) return;
   const idx = Number(btn.dataset.idx);
@@ -465,6 +471,10 @@ fileListEl.addEventListener('click', (e) => {
 
     if (removedUrl) {
       URL.revokeObjectURL(removedUrl);
+    }
+    if (state.videos.length === 0) {
+      state.cutsBackup = null;
+      updateRestoreBackupBtn();
     }
   }
   renderFileList();
@@ -712,49 +722,199 @@ exportResolutionSelect.addEventListener('change', () => {
   syncPreviewCanvasSize();
 });
 
-// 자동 컷 계산 실행
+function createCutsSnapshot() {
+  return {
+    cuts: state.cuts.map((c) => ({
+      ...c,
+      manualBlurs: Array.isArray(c.manualBlurs) ? c.manualBlurs.map((b) => ({ ...b })) : [],
+      videoRef: state.videos[c.fileIndex] || null,
+    })),
+    activeCutIndex: state.activeCutIndex,
+    totalDuration: getTotalCutsDuration(),
+    savedAt: new Date(),
+  };
+}
+
+function updateRestoreBackupBtn() {
+  const backup = state.cutsBackup;
+  if (!backup || !Array.isArray(backup.cuts) || backup.cuts.length === 0) {
+    restoreBackupBtn.classList.add('hidden');
+    return;
+  }
+  const hh = String(backup.savedAt.getHours()).padStart(2, '0');
+  const mm = String(backup.savedAt.getMinutes()).padStart(2, '0');
+  restoreBackupBtn.textContent = `↩ 이전 컷 복원 (${backup.cuts.length}개 · ${formatTime(backup.totalDuration)} · ${hh}:${mm})`;
+  restoreBackupBtn.disabled = Boolean(analyzeAbortController || exportAbortController);
+  restoreBackupBtn.classList.remove('hidden');
+}
+
+function restoreCutsBackup() {
+  if (analyzeAbortController || exportAbortController) return;
+  const backup = state.cutsBackup;
+  if (!backup || !Array.isArray(backup.cuts) || backup.cuts.length === 0) return;
+
+  const restored = [];
+  for (const item of backup.cuts) {
+    let nextFileIdx = item.videoRef ? state.videos.indexOf(item.videoRef) : -1;
+    if (nextFileIdx < 0 && item.url) {
+      nextFileIdx = state.videos.findIndex((v) => v.url === item.url);
+    }
+    if (nextFileIdx < 0) continue;
+    const { videoRef, ...cutData } = item;
+    restored.push({
+      ...cutData,
+      fileIndex: nextFileIdx,
+      manualBlurs: Array.isArray(cutData.manualBlurs)
+        ? cutData.manualBlurs.map((b) => ({ ...b }))
+        : [],
+    });
+  }
+
+  if (restored.length === 0) {
+    state.cutsBackup = null;
+    updateRestoreBackupBtn();
+    analyzeStatus.textContent = '백업된 컷의 원본 영상이 모두 삭제되어 복원할 수 없습니다.';
+    return;
+  }
+
+  restored.forEach((c, i) => {
+    c.id = i + 1;
+  });
+
+  state.playAllMode = false;
+  sourceVideo.pause();
+  bgmAudio.pause();
+  bgmAudio.volume = state.bgmVolume;
+
+  const currentSnapshot = state.cuts.length > 0 ? createCutsSnapshot() : null;
+  state.cuts = restored;
+  state.cutsBackup = currentSnapshot;
+  state.bestCutRankIdx = 0;
+
+  syncPreviewCanvasSize();
+  renderCuts();
+  const targetActive = Math.max(0, Math.min(backup.activeCutIndex ?? 0, state.cuts.length - 1));
+  selectCut(targetActive, false);
+
+  playCutBtn.disabled = false;
+  playAllBtn.disabled = false;
+  pauseBtn.disabled = false;
+  manualBlurModeBtn.disabled = false;
+  saveCurrentThumbBtn.disabled = false;
+  saveBestThumbBtn.disabled = false;
+  exportMp4Btn.disabled = false;
+  emptyOverlay.classList.add('hidden');
+  updateRestoreBackupBtn();
+  analyzeStatus.textContent = `이전 컷 복원 완료 (${state.cuts.length}개 컷 · 다시 누르면 방금 컷으로 전환)`;
+}
+
+restoreBackupBtn.addEventListener('click', restoreCutsBackup);
+
+cancelAnalyzeBtn.addEventListener('click', () => {
+  if (!analyzeAbortController) return;
+  analyzeAbortController.abort();
+  cancelAnalyzeBtn.disabled = true;
+  analyzeStatus.textContent = '자동 컷 계산 중단 중...';
+});
+
+// 자동 컷 계산 실행 (방식 A: 확인 팝업 없이 즉시 실행 · 중단 및 자동 백업 지원)
 analyzeBtn.addEventListener('click', async () => {
-  if (state.videos.length === 0) return;
+  if (state.videos.length === 0 || analyzeAbortController || exportAbortController) return;
+
+  const controller = new AbortController();
+  const { signal } = controller;
+  analyzeAbortController = controller;
+
   analyzeBtn.disabled = true;
+  exportMp4Btn.disabled = true;
+  restoreBackupBtn.disabled = true;
+  cancelAnalyzeBtn.disabled = false;
+  cancelAnalyzeBtn.classList.remove('hidden');
+
+  const onProgress = (msg) => {
+    if (!signal.aborted) {
+      analyzeStatus.textContent = msg;
+    }
+  };
 
   try {
-    state.cuts = await generateAutoCuts(state.videos, {
+    const nextCuts = await generateAutoCuts(state.videos, {
       targetMinutes: state.targetMinutes,
       rhythmPreset: rhythmPresetSelect.value,
       enableMotionWeight: motionWeightCheck.checked,
       enableSilenceSnap: silenceSnapCheck.checked,
-      onProgress: (msg) => {
-        analyzeStatus.textContent = msg;
-      },
+      signal,
+      onProgress,
     });
 
-    syncPreviewCanvasSize();
-    state.bestCutRankIdx = 0;
-    renderCuts();
-    if (state.cuts.length > 0) {
-      selectCut(0, false);
-      playCutBtn.disabled = false;
-      playAllBtn.disabled = false;
-      pauseBtn.disabled = false;
-      manualBlurModeBtn.disabled = false;
-      saveCurrentThumbBtn.disabled = false;
-      saveBestThumbBtn.disabled = false;
-      exportMp4Btn.disabled = false;
-      emptyOverlay.classList.add('hidden');
-      await generateCutThumbnails(state.cuts, (msg) => {
-        analyzeStatus.textContent = msg;
-      });
-      renderCuts();
-    } else {
+    if (signal.aborted) {
+      const abortErr = new Error('자동 컷 계산이 중단되었습니다.');
+      abortErr.name = 'AbortError';
+      throw abortErr;
+    }
+
+    if (nextCuts.length > 0) {
+      await generateCutThumbnails(nextCuts, onProgress, signal);
+    }
+
+    if (signal.aborted) {
+      const abortErr = new Error('자동 컷 계산이 중단되었습니다.');
+      abortErr.name = 'AbortError';
+      throw abortErr;
+    }
+
+    if (nextCuts.length === 0) {
+      if (state.cuts.length > 0) {
+        state.cutsBackup = createCutsSnapshot();
+      }
       clearCutsState('생성된 컷이 없습니다.');
       return;
     }
-    analyzeStatus.textContent = `완료: ${state.cuts.length}개 컷 생성됨`;
+
+    state.playAllMode = false;
+    sourceVideo.pause();
+    bgmAudio.pause();
+    bgmAudio.volume = state.bgmVolume;
+
+    const hadExisting = state.cuts.length > 0;
+    if (hadExisting) {
+      state.cutsBackup = createCutsSnapshot();
+    }
+
+    state.cuts = nextCuts;
+    syncPreviewCanvasSize();
+    state.bestCutRankIdx = 0;
+    renderCuts();
+    selectCut(0, false);
+    playCutBtn.disabled = false;
+    playAllBtn.disabled = false;
+    pauseBtn.disabled = false;
+    manualBlurModeBtn.disabled = false;
+    saveCurrentThumbBtn.disabled = false;
+    saveBestThumbBtn.disabled = false;
+    exportMp4Btn.disabled = false;
+    emptyOverlay.classList.add('hidden');
+
+    analyzeStatus.textContent = hadExisting
+      ? `완료: ${state.cuts.length}개 컷 생성됨 (이전 컷 자동 백업됨)`
+      : `완료: ${state.cuts.length}개 컷 생성됨`;
   } catch (err) {
-    console.error(err);
-    analyzeStatus.textContent = `오류: ${err.message}`;
+    if (err?.name === 'AbortError') {
+      analyzeStatus.textContent =
+        state.cuts.length > 0
+          ? `자동 컷 계산 중단됨 (기존 ${state.cuts.length}개 컷 유지)`
+          : '자동 컷 계산이 중단되었습니다.';
+    } else {
+      console.error(err);
+      analyzeStatus.textContent = `오류: ${err.message}`;
+    }
   } finally {
-    analyzeBtn.disabled = false;
+    analyzeAbortController = null;
+    analyzeBtn.disabled = state.videos.length === 0 || Boolean(exportAbortController);
+    exportMp4Btn.disabled = state.cuts.length === 0 || Boolean(exportAbortController);
+    cancelAnalyzeBtn.disabled = false;
+    cancelAnalyzeBtn.classList.add('hidden');
+    updateRestoreBackupBtn();
   }
 });
 
@@ -765,7 +925,7 @@ function renumberCuts() {
 }
 
 function trimCut(idx, edge, deltaSec) {
-  if (exportAbortController) return;
+  if (analyzeAbortController || exportAbortController) return;
   const cut = state.cuts[idx];
   if (!cut) return;
   const videoMeta = state.videos[cut.fileIndex];
@@ -792,7 +952,7 @@ function trimCut(idx, edge, deltaSec) {
 }
 
 function moveCut(idx, dir) {
-  if (exportAbortController) return;
+  if (analyzeAbortController || exportAbortController) return;
   const targetIdx = idx + dir;
   if (targetIdx < 0 || targetIdx >= state.cuts.length) return;
 
@@ -817,7 +977,7 @@ function moveCut(idx, dir) {
 }
 
 function deleteCut(idx) {
-  if (exportAbortController) return;
+  if (analyzeAbortController || exportAbortController) return;
   if (idx < 0 || idx >= state.cuts.length) return;
 
   state.cuts.splice(idx, 1);
@@ -834,7 +994,7 @@ function deleteCut(idx) {
 }
 
 function cycleCutSpeed(idx) {
-  if (exportAbortController) return;
+  if (analyzeAbortController || exportAbortController) return;
   const cut = state.cuts[idx];
   if (!cut) return;
   const speeds = [1, 2, 4];
@@ -1067,7 +1227,7 @@ function scrollActiveCutIntoView() {
 }
 
 function togglePlayPauseCurrentCut() {
-  if (state.cuts.length === 0 || exportAbortController) return;
+  if (state.cuts.length === 0 || analyzeAbortController || exportAbortController) return;
   if (state.activeCutIndex < 0) {
     selectCut(0, true);
     return;
@@ -1341,7 +1501,7 @@ pauseBtn.addEventListener('click', () => {
 
 // MP4 내보내기
 exportMp4Btn.addEventListener('click', async () => {
-  if (state.cuts.length === 0 || exportAbortController) return;
+  if (state.cuts.length === 0 || analyzeAbortController || exportAbortController) return;
 
   const now = new Date();
   const stamp = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}${String(
@@ -1380,6 +1540,7 @@ exportMp4Btn.addEventListener('click', async () => {
   exportAbortController = new AbortController();
   exportMp4Btn.disabled = true;
   analyzeBtn.disabled = true;
+  restoreBackupBtn.disabled = true;
   cancelExportBtn.classList.remove('hidden');
   exportProgressWrap.classList.remove('hidden');
   exportProgressFill.style.width = '0%';
@@ -1439,6 +1600,7 @@ exportMp4Btn.addEventListener('click', async () => {
     exportMp4Btn.disabled = state.cuts.length === 0;
     analyzeBtn.disabled = state.videos.length === 0;
     cancelExportBtn.classList.add('hidden');
+    updateRestoreBackupBtn();
   }
 });
 

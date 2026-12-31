@@ -77,8 +77,14 @@
                 오디오 파형 스캔으로 말 끊김 회피 (대용량 MP4 부분 스냅)
               </label>
             </div>
-            <button type="button" id="analyzeBtn" class="primary-btn" disabled>
-              자동 컷 계산 시작
+            <div class="analyze-actions">
+              <button type="button" id="analyzeBtn" class="primary-btn" disabled>
+                자동 컷 계산 시작
+              </button>
+              <button type="button" id="cancelAnalyzeBtn" class="cancel-btn hidden">✕ 중단</button>
+            </div>
+            <button type="button" id="restoreBackupBtn" class="secondary-btn restore-backup-btn hidden">
+              ↩ 이전 컷 복원
             </button>
             <div id="analyzeStatus" class="status-text">영상을 먼저 불러오세요.</div>
           </section>
