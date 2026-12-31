@@ -47,6 +47,7 @@ const state = {
   logoOpacity: 0.75,
   manualBlurMode: false,
   dragBlurRect: null,
+  bestCutRankIdx: 0,
 };
 
 const faceEngine = new FacePrivacyEngine();
@@ -326,6 +327,7 @@ function clearCutsState(statusMsg) {
 
   state.cuts = [];
   state.activeCutIndex = -1;
+  state.bestCutRankIdx = 0;
   ctx.fillStyle = '#07080b';
   ctx.fillRect(0, 0, previewCanvas.width, previewCanvas.height);
 
@@ -727,6 +729,7 @@ analyzeBtn.addEventListener('click', async () => {
     });
 
     syncPreviewCanvasSize();
+    state.bestCutRankIdx = 0;
     renderCuts();
     if (state.cuts.length > 0) {
       selectCut(0, false);
@@ -805,6 +808,7 @@ function moveCut(idx, dir) {
   if (idx === 0 || targetIdx === 0) {
     syncPreviewCanvasSize();
   }
+  state.bestCutRankIdx = 0;
   renderCuts();
   const activeCut = state.cuts[state.activeCutIndex];
   if (activeCut) {
@@ -822,6 +826,7 @@ function deleteCut(idx) {
     return;
   }
   renumberCuts();
+  state.bestCutRankIdx = 0;
   const nextActive = Math.max(0, Math.min(state.activeCutIndex, state.cuts.length - 1));
   syncPreviewCanvasSize();
   renderCuts();
@@ -1260,6 +1265,7 @@ saveCurrentThumbBtn.addEventListener('click', async () => {
     if (state.faceBlurEnabled && faceEngine.ready) {
       faceEngine.resetTracking();
       faceEngine.applyPrivacyOnCanvas(tCtx, getFaceOptions(), 0, rect);
+      faceEngine.invalidateCache();
     }
     if (cut.manualBlurs?.length) {
       drawManualBlurs(tCtx, cut.manualBlurs, getFaceOptions());
@@ -1278,71 +1284,37 @@ saveCurrentThumbBtn.addEventListener('click', async () => {
   }
 });
 
-saveBestThumbBtn.addEventListener('click', async () => {
+saveBestThumbBtn.addEventListener('click', () => {
   if (state.cuts.length === 0) return;
-  saveBestThumbBtn.disabled = true;
-  try {
-    const bestCut = state.cuts.reduce((best, c) =>
-      (c.motionScore || 0) > (best.motionScore || 0) ? c : best
-    );
-    const v = document.createElement('video');
-    v.muted = true;
-    v.playsInline = true;
-    v.src = bestCut.url;
-    await new Promise((resolve, reject) => {
-      v.onloadeddata = () => resolve();
-      v.onerror = () => reject(new Error('베스트 컷 영상 로드 실패'));
-    });
-    const mid = (bestCut.start + bestCut.end) / 2;
-    await new Promise((resolve) => {
-      const timer = setTimeout(resolve, 1500);
-      v.addEventListener(
-        'seeked',
-        () => {
-          clearTimeout(timer);
-          resolve();
-        },
-        { once: true }
-      );
-      v.currentTime = mid;
-    });
-    const tmp = document.createElement('canvas');
-    tmp.width = 1280;
-    tmp.height = 720;
-    const tCtx = tmp.getContext('2d');
-    const rect = drawFrameForAspect(
-      tCtx,
-      v,
-      v.videoWidth || 1280,
-      v.videoHeight || 720,
-      tmp.width,
-      tmp.height,
-      '16:9'
-    );
-    if (state.faceBlurEnabled && faceEngine.ready) {
-      faceEngine.resetTracking();
-      faceEngine.applyPrivacyOnCanvas(tCtx, getFaceOptions(), 0, rect);
-    }
-    if (bestCut.manualBlurs?.length) {
-      drawManualBlurs(tCtx, bestCut.manualBlurs, getFaceOptions());
-    }
-    v.removeAttribute('src');
-    v.load();
+  state.playAllMode = false;
+  sourceVideo.pause();
+  bgmAudio.pause();
 
-    const blob = await createThumbnailPngBlob(tmp, {
-      title: state.introTitle,
-      subtitle: (bestCut.subtitle || '').trim(),
-      logoImg: state.logoImg,
-      logoOptions: getLogoOptions(),
-    });
-    await downloadThumbnailBlob(blob, `best_cut${bestCut.id}`);
-    analyzeStatus.textContent = `베스트 컷(#${bestCut.id}) 썸네일 저장 완료`;
-  } catch (err) {
-    console.error(err);
-    analyzeStatus.textContent = `썸네일 저장 실패: ${err.message}`;
-  } finally {
-    saveBestThumbBtn.disabled = state.cuts.length === 0;
+  const ranked = state.cuts
+    .map((c, idx) => ({ idx, score: c.motionScore || 0 }))
+    .sort((a, b) => b.score - a.score);
+
+  const rank = state.bestCutRankIdx % ranked.length;
+  const targetIdx = ranked[rank].idx;
+  state.bestCutRankIdx = (rank + 1) % ranked.length;
+
+  const cut = state.cuts[targetIdx];
+  const mid = Number(((cut.start + cut.end) / 2).toFixed(2));
+  const needsSrcChange = sourceVideo.src !== cut.url;
+
+  selectCut(targetIdx, false);
+  if (needsSrcChange) {
+    sourceVideo.onloadeddata = () => {
+      sourceVideo.onloadeddata = null;
+      sourceVideo.currentTime = mid;
+      faceEngine.invalidateCache();
+    };
+  } else {
+    sourceVideo.currentTime = mid;
+    faceEngine.invalidateCache();
   }
+
+  analyzeStatus.textContent = `추천 썸네일 컷 ${rank + 1}/${ranked.length} (컷 #${cut.id}) — 마음에 들면 '현재 화면 썸네일'로 저장하세요.`;
 });
 
 playCutBtn.addEventListener('click', () => {

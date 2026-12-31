@@ -490,8 +490,33 @@ export function drawLogoWatermark(ctx, logoImg, options = {}) {
   ctx.restore();
 }
 
+function splitBalancedTwoLines(text) {
+  const trimmed = text.trim();
+  const spaces = [];
+  for (let i = 0; i < trimmed.length; i++) {
+    if (trimmed[i] === ' ') spaces.push(i);
+  }
+  if (spaces.length === 0) {
+    const mid = Math.ceil(trimmed.length / 2);
+    return [trimmed.slice(0, mid), trimmed.slice(mid)];
+  }
+  const target = trimmed.length / 2;
+  let best = spaces[0];
+  let bestDist = Math.abs(best - target);
+  for (const s of spaces) {
+    const d = Math.abs(s - target);
+    if (d < bestDist) {
+      bestDist = d;
+      best = s;
+    }
+  }
+  return [trimmed.slice(0, best).trim(), trimmed.slice(best + 1).trim()];
+}
+
 /**
  * 유튜브용 1280x720 PNG 썸네일 생성
+ * - 제목은 한 줄 자동 크기 맞춤 우선, 넘치거나 '|' 입력 시 균형 2줄 분할
+ * - 로고는 하단 어두운 그라데이션 위에 그려 선명도 유지
  */
 export function createThumbnailPngBlob(sourceCanvas, options = {}) {
   const {
@@ -510,22 +535,25 @@ export function createThumbnailPngBlob(sourceCanvas, options = {}) {
 
   drawCover(ctx, sourceCanvas, sourceCanvas.width, sourceCanvas.height, width, height);
 
-  if (logoImg) {
-    drawLogoWatermark(ctx, logoImg, { ...logoOptions, aspectMode: '16:9' });
-  }
-
   const trimmedTitle = (title || '').trim();
   const trimmedSub = (subtitle || '').trim();
 
   if (trimmedTitle || trimmedSub) {
-    // 텍스트 가독성을 위한 하단 어두운 그라데이션
+    // 텍스트 가독성을 위한 하단 어두운 그라데이션 (로고보다 아래 레이어)
     const grad = ctx.createLinearGradient(0, height * 0.42, 0, height);
     grad.addColorStop(0, 'rgba(0, 0, 0, 0)');
     grad.addColorStop(1, 'rgba(0, 0, 0, 0.78)');
     ctx.fillStyle = grad;
     ctx.fillRect(0, height * 0.42, width, height * 0.58);
+  }
 
+  if (logoImg) {
+    drawLogoWatermark(ctx, logoImg, { ...logoOptions, aspectMode: '16:9' });
+  }
+
+  if (trimmedTitle || trimmedSub) {
     const fontFamily = "'Noto Sans KR', 'Apple SD Gothic Neo', 'Malgun Gothic', sans-serif";
+    const maxW = width * 0.88;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'bottom';
 
@@ -536,17 +564,54 @@ export function createThumbnailPngBlob(sourceCanvas, options = {}) {
       ctx.strokeStyle = 'rgba(0, 0, 0, 0.9)';
       ctx.fillStyle = '#fde047';
       ctx.lineJoin = 'round';
-      ctx.strokeText(trimmedSub, width / 2, height - 38, width * 0.88);
-      ctx.fillText(trimmedSub, width / 2, height - 38, width * 0.88);
+      ctx.strokeText(trimmedSub, width / 2, height - 38, maxW);
+      ctx.fillText(trimmedSub, width / 2, height - 38, maxW);
     }
 
     if (trimmedTitle) {
-      const titleSize = Math.round(height * 0.11);
+      let lines;
+      let titleSize;
+
+      if (trimmedTitle.includes('|')) {
+        const pipeIdx = trimmedTitle.indexOf('|');
+        lines = [trimmedTitle.slice(0, pipeIdx).trim(), trimmedTitle.slice(pipeIdx + 1).trim()].filter(Boolean);
+        titleSize = 74;
+        while (titleSize > 40) {
+          ctx.font = `900 ${titleSize}px ${fontFamily}`;
+          if (lines.every((l) => ctx.measureText(l).width <= maxW)) break;
+          titleSize -= 2;
+        }
+      } else {
+        // 기본: 한 줄 자동 크기 맞춤 (79px → 46px)
+        titleSize = Math.round(height * 0.11);
+        let fitsOneLine = false;
+        while (titleSize >= 46) {
+          ctx.font = `900 ${titleSize}px ${fontFamily}`;
+          if (ctx.measureText(trimmedTitle).width <= maxW) {
+            fitsOneLine = true;
+            break;
+          }
+          titleSize -= 2;
+        }
+
+        if (fitsOneLine) {
+          lines = [trimmedTitle];
+        } else {
+          // 한 줄 최소 크기에서도 넘치면 균형 2줄 분할
+          lines = splitBalancedTwoLines(trimmedTitle);
+          titleSize = 64;
+          while (titleSize > 38) {
+            ctx.font = `900 ${titleSize}px ${fontFamily}`;
+            if (lines.every((l) => ctx.measureText(l).width <= maxW)) break;
+            titleSize -= 2;
+          }
+        }
+      }
+
       ctx.font = `900 ${titleSize}px ${fontFamily}`;
-      const lines = wrapTextLines(ctx, trimmedTitle, width * 0.86, 2);
-      const lineH = titleSize * 1.15;
-      const baseBottom = trimmedSub ? height - 102 : height - 54;
-      ctx.lineWidth = Math.max(8, Math.round(titleSize * 0.18));
+      const lineH = titleSize * 1.18;
+      const baseBottom = trimmedSub ? height - 102 : height - 56;
+      ctx.lineWidth = Math.max(6, Math.round(titleSize * 0.18));
       ctx.strokeStyle = 'rgba(0, 0, 0, 0.92)';
       ctx.fillStyle = '#ffffff';
       ctx.lineJoin = 'round';
@@ -555,8 +620,8 @@ export function createThumbnailPngBlob(sourceCanvas, options = {}) {
 
       for (let i = 0; i < lines.length; i++) {
         const y = baseBottom - (lines.length - 1 - i) * lineH;
-        ctx.strokeText(lines[i], width / 2, y, width * 0.88);
-        ctx.fillText(lines[i], width / 2, y, width * 0.88);
+        ctx.strokeText(lines[i], width / 2, y, maxW);
+        ctx.fillText(lines[i], width / 2, y, maxW);
       }
     }
   }
